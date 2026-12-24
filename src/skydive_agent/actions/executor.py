@@ -542,9 +542,9 @@ class MacOSExecutor:
                 old_clip = None
             try:
                 subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=True, timeout=2.0)
-                time.sleep(0.03)
+                time.sleep(0.035)
                 self._press_keys_sync(["cmd", "v"])
-                time.sleep(0.08)
+                time.sleep(0.12)
             finally:
                 if old_clip is not None:
                     try:

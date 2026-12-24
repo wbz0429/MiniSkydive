@@ -20,21 +20,37 @@ from typing import Any, AsyncIterator, Protocol
 
 import httpx
 
+from urllib.parse import urlparse
+
 from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
 
 
-def _ensure_loopback_no_proxy() -> None:
-    """Prevent macOS system proxies (e.g. ClashX/Surge) from intercepting local 127.0.0.1/localhost LLM tunnels."""
+def _ensure_loopback_no_proxy(extra_host: str | None = None) -> None:
+    """Prevent macOS system proxies (e.g. Clash/Surge) from intercepting local or direct-IP MaaS gateways."""
+    hosts = ["127.0.0.1", "localhost", "::1"]
+    if extra_host and extra_host not in hosts:
+        hosts.append(extra_host)
     for key in ("NO_PROXY", "no_proxy"):
         cur = os.environ.get(key, "")
         items = [x.strip() for x in cur.split(",") if x.strip()]
         changed = False
-        for host in ("127.0.0.1", "localhost", "::1"):
+        for host in hosts:
             if host not in items:
                 items.append(host)
                 changed = True
         if changed:
             os.environ[key] = ",".join(items)
+
+
+def _is_direct_ip_or_local(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").strip()
+    except Exception:
+        return False
+    if not host or host in ("localhost", "::1"):
+        return True
+    parts = host.split(".")
+    return len(parts) == 4 and all(p.isdigit() for p in parts)
 
 
 @dataclass
@@ -65,10 +81,13 @@ class UnifiedDualModeLLM:
     ):
         self.cfg = cfg
         self.session_id: str = session_id or f"s_{uuid.uuid4().hex[:16]}"
-        _ensure_loopback_no_proxy()
+        parsed_host = urlparse(cfg.base_url or "").hostname
+        _ensure_loopback_no_proxy(parsed_host)
         self._owns_client = http_client is None
+        bypass_proxy = _is_direct_ip_or_local(cfg.base_url or "")
         self._client = http_client or httpx.AsyncClient(
             timeout=httpx.Timeout(cfg.timeout_s, connect=10.0),
+            trust_env=not bypass_proxy,
         )
         self.last_usage: dict[str, Any] = {}
         self.last_ttft_ms: float | None = None
@@ -198,9 +217,14 @@ class UnifiedDualModeLLM:
             "max_tokens": self.cfg.action_max_tokens,
             "temperature": 0.1,
         }
+        # Set OpenAI-standard reasoning_effort="none" so MaaS gateways (DeepSeek V4.1 Flash / GPT-6.1 Terra)
+        # truly skip thinking (cuts latency from ~3.5s -> ~0.88s) in addition to vLLM chat_template_kwargs.
+        d = (self.cfg.dialect or "").strip().lower()
+        if d not in ("gemini", "gemini_live", "openai_realtime"):
+            payload["reasoning_effort"] = "none"
         if self._supports_template_kwargs():
             template_kwargs: dict[str, Any] = {"enable_thinking": False}
-            if self.cfg.dialect.lower() == "deepseek":
+            if d == "deepseek":
                 template_kwargs["thinking_mode"] = "chat"
             payload["chat_template_kwargs"] = template_kwargs
         return payload
@@ -214,15 +238,16 @@ class UnifiedDualModeLLM:
             "max_tokens": self.cfg.reflect_max_tokens,
             "response_format": {"type": "json_object"},
         }
+        d = (self.cfg.dialect or "").strip().lower()
+        if d not in ("gemini", "gemini_live", "openai_realtime"):
+            payload["reasoning_effort"] = self.cfg.reflect_reasoning_effort
         if self._supports_template_kwargs():
             template_kwargs: dict[str, Any] = {
                 "enable_thinking": True,
                 "reasoning_effort": self.cfg.reflect_reasoning_effort,
             }
-            if self.cfg.dialect.lower() == "deepseek":
+            if d == "deepseek":
                 template_kwargs["thinking_mode"] = "thinking"
-            else:
-                payload["reasoning_effort"] = self.cfg.reflect_reasoning_effort
             payload["chat_template_kwargs"] = template_kwargs
         return payload
 

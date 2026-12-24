@@ -63,7 +63,11 @@ ensure_remote_tunnel() {
 
 check_services() {
   local llm_root="${LLM_URL%/v1}"
-  if curl -sS --max-time 2 "${LLM_URL}/models" >/dev/null 2>&1; then
+  local auth_args=()
+  if [ -n "${SKYDIVE_API_TOKEN:-}" ]; then
+    auth_args=(-H "Authorization: Bearer ${SKYDIVE_API_TOKEN}")
+  fi
+  if curl -sfS --noproxy '*' --max-time 4 "${auth_args[@]}" "${LLM_URL}/models" >/dev/null 2>&1; then
     echo "[OK] LLM endpoint reachable on ${LLM_URL}"
   elif [[ "$LLM_URL" == "http://127.0.0.1:8002/v1" ]] && curl -sS --max-time 2 "http://127.0.0.1:8000/v1/models" >/dev/null 2>&1; then
     export SKYDIVE_API_BASE_URL="http://127.0.0.1:8000/v1"
