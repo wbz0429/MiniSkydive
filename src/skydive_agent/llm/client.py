@@ -199,6 +199,21 @@ class UnifiedDualModeLLM:
         base = sanitize_ascii_field(self.cfg.base_url).rstrip("/")
         return f"{base}/chat/completions"
 
+    def _reflect_model_name(self) -> str:
+        return sanitize_ascii_field(self.cfg.reflect_model) or self.cfg.model
+
+    def _reflect_endpoint(self) -> str:
+        custom = sanitize_ascii_field(self.cfg.reflect_base_url).rstrip("/")
+        if custom:
+            return f"{custom}/chat/completions"
+        return self._endpoint()
+
+    def _reflect_headers(self) -> dict[str, str]:
+        headers = self._headers()
+        if custom_key := sanitize_api_token(self.cfg.reflect_api_key_value):
+            headers["Authorization"] = f"Bearer {custom_key}"
+        return headers
+
     def _supports_template_kwargs(self) -> bool:
         d = (self.cfg.dialect or "").strip().lower()
         u = (self.cfg.base_url or "").strip().lower()
@@ -229,9 +244,15 @@ class UnifiedDualModeLLM:
             payload["chat_template_kwargs"] = template_kwargs
         return payload
 
-    def build_low_reflect_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
+    def build_low_reflect_payload(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        reasoning_effort_override: str | None = None,
+    ) -> dict[str, Any]:
+        effort = (reasoning_effort_override if reasoning_effort_override is not None else self.cfg.reflect_reasoning_effort).strip().lower()
         payload: dict[str, Any] = {
-            "model": self.cfg.model,
+            "model": self._reflect_model_name(),
             "messages": messages,
             "stream": False,
             "temperature": 0.2,
@@ -240,14 +261,19 @@ class UnifiedDualModeLLM:
         }
         d = (self.cfg.dialect or "").strip().lower()
         if d not in ("gemini", "gemini_live", "openai_realtime"):
-            payload["reasoning_effort"] = self.cfg.reflect_reasoning_effort
+            payload["reasoning_effort"] = effort
         if self._supports_template_kwargs():
-            template_kwargs: dict[str, Any] = {
-                "enable_thinking": True,
-                "reasoning_effort": self.cfg.reflect_reasoning_effort,
-            }
-            if d == "deepseek":
-                template_kwargs["thinking_mode"] = "thinking"
+            if effort == "none":
+                template_kwargs: dict[str, Any] = {"enable_thinking": False}
+                if d == "deepseek":
+                    template_kwargs["thinking_mode"] = "chat"
+            else:
+                template_kwargs = {
+                    "enable_thinking": True,
+                    "reasoning_effort": effort,
+                }
+                if d == "deepseek":
+                    template_kwargs["thinking_mode"] = "thinking"
             payload["chat_template_kwargs"] = template_kwargs
         return payload
 
@@ -312,22 +338,35 @@ class UnifiedDualModeLLM:
                     continue
                 raise
 
-    async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+    async def reflect_low_thinking(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        reasoning_effort_override: str | None = None,
+    ) -> LLMCallResult:
         await self._ensure_dedup_probe()
         t0 = time.perf_counter()
         force_keys: set[str] | None = None
         resp: httpx.Response | None = None
+        use_separate_ep = bool(sanitize_ascii_field(self.cfg.reflect_base_url))
+        ep_url = self._reflect_endpoint()
+        ep_headers = self._reflect_headers()
         for attempt in range(3):
-            wire_msgs, newly_sent = self._compress_images(messages, force_upload_keys=force_keys)
-            payload = self.build_low_reflect_payload(wire_msgs)
+            if use_separate_ep:
+                wire_msgs, newly_sent = messages, []
+            else:
+                wire_msgs, newly_sent = self._compress_images(messages, force_upload_keys=force_keys)
+            payload = self.build_low_reflect_payload(wire_msgs, reasoning_effort_override=reasoning_effort_override)
             try:
-                resp = await self._client.post(self._endpoint(), headers=self._headers(), json=payload)
+                resp = await self._client.post(ep_url, headers=ep_headers, json=payload)
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:
-                if self._activate_fallback(type(exc).__name__):
+                if not use_separate_ep and self._activate_fallback(type(exc).__name__):
                     force_keys = None
+                    ep_url = self._reflect_endpoint()
+                    ep_headers = self._reflect_headers()
                     continue
                 raise
-            if resp.status_code == 409 and attempt == 0:
+            if resp.status_code == 409 and attempt == 0 and not use_separate_ep:
                 try:
                     missing = set(resp.json().get("missing_keys") or [])
                 except Exception:
@@ -335,10 +374,12 @@ class UnifiedDualModeLLM:
                 self._uploaded_img_keys.difference_update(missing)
                 force_keys = missing or set(self._uploaded_img_keys)
                 continue
-            if resp.status_code in (502, 503, 504) and self._activate_fallback(f"HTTP {resp.status_code}"):
+            if resp.status_code in (502, 503, 504) and not use_separate_ep and self._activate_fallback(f"HTTP {resp.status_code}"):
                 force_keys = None
+                ep_url = self._reflect_endpoint()
+                ep_headers = self._reflect_headers()
                 continue
-            if resp.status_code < 400:
+            if resp.status_code < 400 and not use_separate_ep:
                 self._uploaded_img_keys.update(newly_sent)
             break
         assert resp is not None

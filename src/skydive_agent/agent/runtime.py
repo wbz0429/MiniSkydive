@@ -7,6 +7,7 @@ c) Shared 32K KV-cache memory (immutable system prompt + append-only timestamped
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import inspect
 import io
 import math
@@ -37,7 +38,7 @@ from ..context.memory import SharedKVCacheMemory32K
 from ..llm.client import DualModeLLM, UnifiedDualModeLLM
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
 from .prompts import build_system_prompt
-from .reflector import PostActionReflector
+from .reflector import BlackboardState, PostActionReflector
 
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
 _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
@@ -45,7 +46,8 @@ _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
     "say", "open_app", "open_url", "move", "click", "double_click", "scroll", "wait", "noop",
 })
 _FAST_OUTPUT = (
-    "Emit exactly one GUI command, or stream the full sequence of screen overlay lines followed by done, "
+    "Emit ONE GUI command (or `wait MS` followed by one follow-up command for a known cooldown/timed cue, "
+    "or `mouse_down` + `move` for continuous hold-drag), or stream screen overlay lines followed by done, "
     'or reply with `say "..."` + `done` (never output `noop` to a direct user request). No thinking or prose.'
 )
 
@@ -121,6 +123,21 @@ class SkyDiveRuntime:
         self._live_stream_frames: list[ScreenFrame] = []
         self._live_stream_event = asyncio.Event()
         self._live_speech_event = asyncio.Event()
+        # H2: Rolling timestamped frame ring buffer for audio-onset visual timeline grounding
+        self._frame_ring: deque[ScreenFrame] = deque(maxlen=160)
+        self._last_active_frame_push_m: float = 0.0
+        self._last_watch_trigger_m: float = 0.0
+        self._active_speech_onset_ts: float = 0.0
+        self._pending_voice_timelines: list[tuple[str, float, list[tuple[float, str, ScreenFrame]]]] = []
+        self._recent_voice_log: list[str] = []
+        # H1: RUA Asynchronous Non-Blocking System 2 Blackboard + Epoch/Frame CAS
+        self._blackboard: BlackboardState | None = None
+        self._plan_epoch: int = 0
+        self._async_reflect_task: asyncio.Task[Any] | None = None
+        self._async_reflect_kind: str = ""
+        self._async_reflect_last_step: int = 0
+        self._async_reflect_dirty: bool = False
+        self._final_speech_seq: int = 0
 
     @property
     def session_id(self) -> str:
@@ -442,17 +459,19 @@ class SkyDiveRuntime:
 
     def _store_captured_frame(self, frame: ScreenFrame, label: str) -> ScreenFrame:
         """Sequence, archive, and publish a frame obtained from a pull/fresh capture source."""
+        compact = self._prepare_model_frame(frame, max_edge=self.cfg.agent.model_frame_max_edge, jpeg_quality=55) or frame
         self._frame_seq += 1
         sequenced = ScreenFrame(
-            jpeg_bytes=frame.jpeg_bytes,
-            width=frame.width,
-            height=frame.height,
+            jpeg_bytes=compact.jpeg_bytes,
+            width=compact.width,
+            height=compact.height,
             seq=self._frame_seq,
-            ts=frame.ts,
-            mime_type=frame.mime_type,
+            ts=compact.ts,
+            mime_type=compact.mime_type,
         )
         saved = self.history.save_frame(sequenced, label=label)
         self._latest_frame = saved
+        self.record_ring_frame(saved)
         self._notify_frame_sync(saved, label)
         return saved
 
@@ -579,6 +598,11 @@ class SkyDiveRuntime:
             await asyncio.gather(task, return_exceptions=True)
         self._active_task = None
         self._current_goal = None
+        self._plan_epoch += 1
+        if self._async_reflect_task is not None and not self._async_reflect_task.done():
+            self._async_reflect_task.cancel()
+            await asyncio.gather(self._async_reflect_task, return_exceptions=True)
+            self._async_reflect_task = None
         if reason in ("user_esc", "user_stop") or reason.startswith("nack:"):
             self._active_watch_items.clear()
         self._state = "idle"
@@ -704,9 +728,242 @@ class SkyDiveRuntime:
             return await self._active_task
         return {"status": "early_started", "partial": text}
 
+    def _prepare_model_frame(
+        self,
+        frame: ScreenFrame | None,
+        *,
+        max_edge: int | None = None,
+        jpeg_quality: int = 55,
+    ) -> ScreenFrame | None:
+        """Downscale a frame for low-latency model vision encoding while preserving metadata."""
+        if frame is None:
+            return None
+        edge = int(max_edge if max_edge is not None else self.cfg.agent.model_frame_max_edge)
+        if edge <= 0 or max(frame.width, frame.height) <= edge:
+            return frame
+        c = self._downscale_frame(frame, edge, jpeg_quality=jpeg_quality)
+        return ScreenFrame(
+            jpeg_bytes=c.jpeg_bytes,
+            width=c.width,
+            height=c.height,
+            seq=frame.seq,
+            ts=frame.ts,
+            mime_type=c.mime_type,
+            saved_path=frame.saved_path,
+        )
+
+    def record_ring_frame(self, frame: ScreenFrame) -> None:
+        """Append a compact timestamped frame to the rolling audiovisual ring buffer."""
+        compact = self._prepare_model_frame(frame, max_edge=self.cfg.agent.model_frame_max_edge, jpeg_quality=55)
+        if compact is None:
+            return
+        if self._frame_ring and compact.jpeg_bytes == self._frame_ring[-1].jpeg_bytes and (compact.ts - self._frame_ring[-1].ts) < 0.15:
+            return
+        self._frame_ring.append(compact)
+        cutoff = compact.ts - max(3.0, float(self.cfg.agent.frame_ring_max_seconds))
+        while len(self._frame_ring) > 16 and self._frame_ring[0].ts < cutoff:
+            self._frame_ring.popleft()
+
+    @staticmethod
+    def _burn_timecode_banner(
+        frame: ScreenFrame,
+        label: str,
+        *,
+        bg: tuple[int, int, int] = (30, 30, 30),
+        fg: tuple[int, int, int] = (255, 255, 255),
+    ) -> ScreenFrame:
+        """Prepend a crisp 28px high-contrast timecode header bar ABOVE a compact historical timeline frame.
+
+        Only used on non-clickable historical reference thumbnails (never alters the live clickable frame).
+        """
+        try:
+            with Image.open(io.BytesIO(frame.jpeg_bytes)) as im:
+                rgb = im.convert("RGB")
+                w, h = rgb.size
+                bar_h = 28
+                out = Image.new("RGB", (w, h + bar_h), bg)
+                out.paste(rgb, (0, bar_h))
+                draw = ImageDraw.Draw(out)
+                draw.text((10, 7), label, fill=fg)
+                buf = io.BytesIO()
+                out.save(buf, format="JPEG", quality=58)
+                return ScreenFrame(
+                    jpeg_bytes=buf.getvalue(),
+                    width=w,
+                    height=h + bar_h,
+                    seq=frame.seq,
+                    ts=frame.ts,
+                    mime_type="image/jpeg",
+                    saved_path=frame.saved_path,
+                )
+        except Exception:
+            return frame
+
+    def extract_onset_timeline(
+        self,
+        onset_ts: float,
+        *,
+        max_before: int = 2,
+        max_after: int = 2,
+        diff_threshold: float = 0.04,
+    ) -> list[tuple[float, str, ScreenFrame]]:
+        """Extract visually distinct keyframes anchored around exact VAD voice onset (`onset_ts`).
+
+        Returns chronological `(rel_sec, label, bannered_frame)` tuples ONLY when at least one real
+        visual scene/slide transition occurred around `[onset_ts - 5.5s, now]` (zero token overhead
+        on static desktop screens!).
+        """
+        if not self._frame_ring or onset_ts <= 0:
+            return []
+        # Compensate ~100ms audio capture/IPC buffer delay so 0.00s aligns tightly with true audio start
+        eff_onset = onset_ts - 0.10
+        frames = [f for f in self._frame_ring if (eff_onset - 5.5) <= f.ts <= (time.time() + 0.5)]
+        if not frames:
+            return []
+
+        # Pick the frame closest to exact speech onset (preferring <= eff_onset + 0.08s so we don't jump ahead)
+        anchor_idx = min(
+            range(len(frames)),
+            key=lambda i: (abs(frames[i].ts - eff_onset) + (0.06 if frames[i].ts > eff_onset + 0.08 else 0.0)),
+        )
+        anchor = frames[anchor_idx]
+
+        # Walk backward from anchor collecting visually distinct prior states (-1, -2 transitions before onset)
+        before: list[ScreenFrame] = []
+        ref_jpg = anchor.jpeg_bytes
+        for i in range(anchor_idx - 1, -1, -1):
+            cand = frames[i]
+            if self._visual_diff_ratio(ref_jpg, cand.jpeg_bytes) >= diff_threshold:
+                before.append(cand)
+                ref_jpg = cand.jpeg_bytes
+                if len(before) >= max_before:
+                    break
+        before.reverse()
+
+        # Walk forward from anchor collecting visually distinct later states (+1, +2 transitions after onset)
+        after: list[ScreenFrame] = []
+        ref_jpg = anchor.jpeg_bytes
+        for i in range(anchor_idx + 1, len(frames)):
+            cand = frames[i]
+            if self._visual_diff_ratio(ref_jpg, cand.jpeg_bytes) >= diff_threshold:
+                after.append(cand)
+                ref_jpg = cand.jpeg_bytes
+                if len(after) >= max_after:
+                    break
+
+        if not before and not after:
+            return []
+
+        motion_edge = int(self.cfg.agent.motion_frame_max_edge)
+        timeline: list[tuple[float, str, ScreenFrame]] = []
+        for idx_b, fr in enumerate(before):
+            steps_back = len(before) - idx_b
+            rel = fr.ts - eff_onset
+            lbl = f"[-{steps_back} TRANSITION BEFORE VOICE ONSET | {rel:+.2f}s]"
+            c = self._prepare_model_frame(fr, max_edge=motion_edge, jpeg_quality=55) or fr
+            c = self._burn_timecode_banner(c, lbl, bg=(28, 78, 168))
+            timeline.append((rel, f"{rel:+.2f}s ({steps_back} visual transition(s) BEFORE voice onset)", c))
+        rel_a = anchor.ts - eff_onset
+        lbl_a = f"[*** 0 AT EXACT VOICE ONSET (ANCHOR) | {rel_a:+.2f}s ***]"
+        ca = self._prepare_model_frame(anchor, max_edge=motion_edge, jpeg_quality=58) or anchor
+        ca = self._burn_timecode_banner(ca, lbl_a, bg=(188, 28, 28))
+        timeline.append((rel_a, f"{rel_a:+.2f}s (AT EXACT VOICE ONSET — anchor frame)", ca))
+        for idx_f, fr in enumerate(after):
+            steps_fwd = idx_f + 1
+            rel = fr.ts - eff_onset
+            lbl = f"[+{steps_fwd} TRANSITION AFTER VOICE ONSET | {rel:+.2f}s]"
+            c = self._prepare_model_frame(fr, max_edge=motion_edge, jpeg_quality=55) or fr
+            c = self._burn_timecode_banner(c, lbl, bg=(32, 118, 56))
+            timeline.append((rel, f"{rel:+.2f}s ({steps_fwd} visual transition(s) AFTER voice onset)", c))
+        return timeline
+
+    async def on_live_frame(self, frame: ScreenFrame, change_ratio: float) -> None:
+        """Unified live frame intake: updates rolling onset ring buffer + active stream / idle screen watch."""
+        self.record_ring_frame(frame)
+        now_m = time.monotonic()
+        ag = self.cfg.agent
+        if self._state == "running":
+            if change_ratio >= ag.active_stream_min_change_ratio and (now_m - self._last_active_frame_push_m) >= ag.active_stream_min_interval_s:
+                self._last_active_frame_push_m = now_m
+                self.push_live_stream_update(frame=frame, change_ratio=change_ratio)
+        elif self.is_idle and (not self.vad.in_speech or ag.non_blocking_live_audio):
+            if (
+                change_ratio >= ag.watch_min_change_ratio
+                and (now_m - self._last_watch_trigger_m) >= ag.watch_min_interval_s
+                and (now_m - self.last_action_finished_at) >= ag.watch_post_action_cooldown_s
+            ):
+                self._last_watch_trigger_m = now_m
+                await self.submit_screen_watch(frame, change_ratio=change_ratio, wait=False)
+
+    async def on_live_audio_event(
+        self,
+        kind: str,
+        *,
+        text: str = "",
+        onset_ts: float = 0.0,
+        prob: float | None = None,
+    ) -> None:
+        """Unified full-duplex audio intake with audio-onset timeline & non-destructive mid-task voice injection."""
+        ag = self.cfg.agent
+        if kind == "speech_start":
+            self._active_speech_onset_ts = onset_ts or time.time()
+            if not ag.non_blocking_live_audio and self._state in ("running", "watching"):
+                self.set_soft_pause(True)
+            return
+
+        cleaned = text.strip()
+        stripped = cleaned.strip("。，！？,.!?…~～、 ")
+        _fillers = {"嗯", "啊", "呃", "哦", "唉", "喂", "うん", "ん", "あ", "uh", "um", "hm", "hmm", "ah", "oh"}
+        if not stripped or stripped.lower() in _fillers:
+            if kind == "speech_final":
+                self.set_soft_pause(False)
+            return
+
+        if kind == "speech_partial":
+            if self._state == "running":
+                self.push_live_stream_update(speech=cleaned, frame=None)
+            elif ag.early_action_on_partial and self.is_idle:
+                await self.submit_partial_speech(cleaned, wait=False)
+            return
+
+        if kind == "speech_final":
+            self._final_speech_seq += 1
+            eff_onset = onset_ts or self._active_speech_onset_ts or (time.time() - 0.8)
+            timeline = self.extract_onset_timeline(eff_onset)
+            self._recent_voice_log.append(f"[{format_ts(eff_onset)}] {cleaned}")
+            if len(self._recent_voice_log) > 20:
+                self._recent_voice_log = self._recent_voice_log[-20:]
+
+            # Non-destructive mid-task voice injection: keep the active top-level goal & continuous loop alive!
+            if (
+                ag.non_blocking_live_audio
+                and self._state == "running"
+                and self._active_task is not None
+                and not self._active_task.done()
+            ):
+                self._pending_voice_timelines.append((cleaned, eff_onset, timeline))
+                if len(self._pending_voice_timelines) > 4:
+                    self._pending_voice_timelines = self._pending_voice_timelines[-4:]
+                self._live_stream_notes.append(f"FINAL LIVE SPEECH (onset {format_ts(eff_onset)}): \"{cleaned}\"")
+                if len(self._live_stream_notes) > 8:
+                    self._live_stream_notes = self._live_stream_notes[-8:]
+                self._async_reflect_dirty = True
+                self._live_speech_event.set()
+                self._live_stream_event.set()
+                self.set_soft_pause(False)
+                return
+
+            # Idle or watching: start a normal voice task while still preserving the onset visual timeline for step 1!
+            if timeline:
+                self._pending_voice_timelines.append((cleaned, eff_onset, timeline))
+                if len(self._pending_voice_timelines) > 2:
+                    self._pending_voice_timelines = self._pending_voice_timelines[-2:]
+            await self.submit_text(cleaned, source="voice", wait=False)
+
     def _ingest_live_frame(self, frame: ScreenFrame, *, label: str) -> ScreenFrame:
         """Downscale, deduplicate, sequence, and archive a live stream frame consistently."""
-        compact = self._downscale_frame(frame, self.cfg.agent.watch_max_edge)
+        eff_edge = self.cfg.agent.model_frame_max_edge or self.cfg.agent.watch_max_edge
+        compact = self._downscale_frame(frame, eff_edge, jpeg_quality=55)
         if self._latest_frame is not None and compact.jpeg_bytes == self._latest_frame.jpeg_bytes:
             return self._latest_frame
         self._frame_seq += 1
@@ -764,11 +1021,11 @@ class SkyDiveRuntime:
                 if idx not in seen:
                     seen.add(idx)
                     picked.append(frames[idx])
-        # Compact intermediate trajectory frames to 640px max-edge (~4x fewer tokens & bytes)
-        # while keeping the final live frame at full resolution for exact pixel coordinate grounding.
+        # Compact intermediate trajectory frames to `motion_frame_max_edge` (default 560px)
+        # while keeping the final live frame at `model_frame_max_edge` (default 800px) for exact pixel grounding.
         compacted: list[ScreenFrame] = []
         for fr in picked[:-1]:
-            c = cls._downscale_frame(fr, 640, jpeg_quality=50)
+            c = cls._downscale_frame(fr, 560, jpeg_quality=50)
             compacted.append(
                 ScreenFrame(
                     jpeg_bytes=c.jpeg_bytes,
@@ -780,7 +1037,19 @@ class SkyDiveRuntime:
                     saved_path=fr.saved_path,
                 )
             )
-        compacted.append(picked[-1])
+        final_fr = picked[-1]
+        cf = cls._downscale_frame(final_fr, 800, jpeg_quality=55)
+        compacted.append(
+            ScreenFrame(
+                jpeg_bytes=cf.jpeg_bytes,
+                width=cf.width,
+                height=cf.height,
+                seq=final_fr.seq,
+                ts=final_fr.ts,
+                mime_type=cf.mime_type,
+                saved_path=final_fr.saved_path,
+            )
+        )
         return compacted[0], compacted[1:]
 
     def push_live_stream_update(
@@ -791,22 +1060,22 @@ class SkyDiveRuntime:
         change_ratio: float = 0.0,
     ) -> None:
         """Feed live incremental speech or visual screen changes directly into an active inference loop."""
-        updated = False
+        wake_needed = False
         if speech and speech.strip():
             self._live_stream_notes.append(f"Live partial speech: {speech.strip()}")
             self._live_speech_event.set()
-            updated = True
+            wake_needed = True
         if frame is not None:
             if not self._live_stream_frames or frame.jpeg_bytes != self._live_stream_frames[-1].jpeg_bytes:
                 self._live_stream_frames.append(frame)
                 if len(self._live_stream_frames) > 24:
                     self._live_stream_frames = self._live_stream_frames[-24:]
-            if change_ratio > 0:
+            if change_ratio >= 0.045:
                 self._live_stream_notes.append(f"Live screen changed ({change_ratio * 100:.1f}%, seq={frame.seq})")
-            updated = True
+                wake_needed = True
         if len(self._live_stream_notes) > 8:
             self._live_stream_notes = self._live_stream_notes[-8:]
-        if updated:
+        if wake_needed:
             self._live_stream_event.set()
 
     async def submit_screen_watch(
@@ -918,7 +1187,78 @@ class SkyDiveRuntime:
         if not proactive_watch and not early_partial:
             self._tasks_processed += 1
             self._user_request_count += 1
+            self._plan_epoch += 1
+            self._blackboard = None
+            self._async_reflect_last_step = 0
+            self._async_reflect_dirty = False
             await self._emit("task.started", goal=goal, source=source)
+
+        run_epoch = self._plan_epoch
+        recent_action_strs: list[str] = []
+
+        def _maybe_spawn_async_blackboard(
+            trigger_reason: str,
+            snap_frame: ScreenFrame | None,
+            *,
+            timeline_utterance: str = "",
+            timeline_frames: list[tuple[float, str, ScreenFrame]] | None = None,
+            force: bool = False,
+        ) -> None:
+            if not self.cfg.agent.async_reflect or proactive_watch or early_partial:
+                return
+            if self._async_reflect_task is not None and not self._async_reflect_task.done():
+                if not force:
+                    return
+                self._async_reflect_task.cancel()
+            self._async_reflect_last_step = step
+            self._async_reflect_dirty = False
+            self._async_reflect_kind = trigger_reason
+            snap_seq = snap_frame.seq if snap_frame is not None else self._frame_seq
+            snap_compact = self._prepare_model_frame(snap_frame, max_edge=640, jpeg_quality=55)
+            prior_bb = self._blackboard
+            acts_copy = list(recent_action_strs[-10:])
+            voice_copy = list(self._recent_voice_log[-8:])
+            tl_copy = list(timeline_frames) if timeline_frames else None
+
+            async def _bg_reflect() -> None:
+                try:
+                    bb = await self.reflector.evaluate_async_blackboard(
+                        goal=goal,
+                        step=step,
+                        base_frame_seq=snap_seq,
+                        plan_epoch=run_epoch,
+                        recent_actions=acts_copy,
+                        recent_voice=voice_copy,
+                        prior_blackboard=prior_bb,
+                        snapshot_frame=snap_compact,
+                        timeline_utterance=timeline_utterance,
+                        timeline_frames=tl_copy,
+                    )
+                    # Epoch CAS: commit ONLY if this goal is still active!
+                    if bb.plan_epoch == self._plan_epoch and not self._cancel_event.is_set():
+                        self._blackboard = bb
+                        await self._emit(
+                            "reflection.json",
+                            step=step,
+                            async_blackboard=True,
+                            trigger=trigger_reason,
+                            decision={
+                                "task_completed": bb.task_completed,
+                                "should_continue": not bb.task_completed,
+                                "next_action_plan": bb.active_subgoal or bb.correction,
+                                "world_state": bb.world_state,
+                                "constraints": bb.constraints,
+                            },
+                            elapsed_ms=round(bb.elapsed_ms, 1),
+                            usage=bb.usage,
+                            has_reasoning=False,
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc_bb:
+                    print(f"[ASYNC-S2 WARN] {exc_bb}", flush=True)
+
+            self._async_reflect_task = asyncio.create_task(_bg_reflect())
 
         # Capture/prepare initial screenshot for this turn
         if instant_clear:
@@ -964,6 +1304,10 @@ class SkyDiveRuntime:
         else:
             initial_frame = self._latest_frame
 
+        if initial_frame is not None:
+            initial_frame = self._prepare_model_frame(initial_frame)
+            self._latest_frame = initial_frame
+
         step = 0
         burst_steps = 0
         all_steps: list[dict[str, Any]] = []
@@ -976,6 +1320,8 @@ class SkyDiveRuntime:
         pending_fast_summary = ""
         post_action_stale_note = ""
         recent_signatures: list[str] = []
+        stagnant_repeat_count = 0
+        last_step_jpg: bytes | None = initial_frame.jpeg_bytes if initial_frame is not None else None
         consecutive_waits = 0
         from_reflect = False
         post_think_frames: list[ScreenFrame] = []
@@ -1097,7 +1443,10 @@ class SkyDiveRuntime:
                     motion_note = ""
                     if len(live_frames) >= 2:
                         had_live_motion = True
-                        attach_frame, attach_extra_frames = self._sample_motion_frames(live_frames, max_frames=5)
+                        attach_frame, attach_extra_frames = self._sample_motion_frames(
+                            live_frames,
+                            max_frames=max(2, int(self.cfg.agent.motion_max_frames)),
+                        )
                         shown_frames = ([attach_frame] if attach_frame else []) + attach_extra_frames
                         seq_desc = " -> ".join(f"seq={f.seq}@{f.ts_str}" for f in shown_frames)
                         motion_note = (
@@ -1105,7 +1454,7 @@ class SkyDiveRuntime:
                             "the last attached image is the current live screen).\n"
                         )
                     elif len(live_frames) == 1:
-                        attach_frame = live_frames[0]
+                        attach_frame = self._prepare_model_frame(live_frames[0])
                     else:
                         attach_frame = None
                     stream_notes = ""
@@ -1176,11 +1525,67 @@ class SkyDiveRuntime:
                     )
                     recalled_history = ""
 
+                # H2: Attach Audio-Onset Deduplicated Visual Timeline whenever voice onset crossed visual changes
+                if self._pending_voice_timelines and not early_partial and not proactive_watch:
+                    v_text, v_onset, v_timeline = self._pending_voice_timelines.pop(-1)
+                    self._pending_voice_timelines.clear()
+                    if v_timeline:
+                        live_tail = self._prepare_model_frame(
+                            attach_extra_frames[-1] if attach_extra_frames else (attach_frame or self._latest_frame)
+                        )
+                        tl_frames = [fr for _, _, fr in v_timeline]
+                        tl_lines = [
+                            f"[AUDIO-VISUAL TIMELINE anchored at VOICE ONSET (t=0.00s) for speech: \"{v_text}\"]"
+                        ]
+                        for idx_t, (_, lbl, _) in enumerate(v_timeline, 1):
+                            tl_lines.append(f"  Image {idx_t}: {lbl}")
+                        if live_tail is not None:
+                            tl_frames.append(live_tail)
+                            tl_lines.append(
+                                f"  Image {len(tl_frames)}: CURRENT LIVE SCREEN ({live_tail.width}x{live_tail.height} px — use for clicking)"
+                            )
+                        attach_frame = tl_frames[0]
+                        attach_extra_frames = tl_frames[1:]
+                        fast_user_text = "\n".join(tl_lines) + "\n" + fast_user_text
+                        # H1+H2 Synergy: immediately dispatch the exact audio-onset timeline to Async System 2
+                        # in parallel (0ms stall on System 1!) so S2 locks the visual target description onto the Blackboard!
+                        _maybe_spawn_async_blackboard(
+                            "audio_onset_timeline",
+                            live_tail,
+                            timeline_utterance=v_text,
+                            timeline_frames=v_timeline,
+                            force=True,
+                        )
+                else:
+                    if attach_frame is not None and not attach_extra_frames:
+                        attach_frame = self._prepare_model_frame(attach_frame)
+
+                # H1: Inject validated Asynchronous System-2 Symbolic Blackboard with Frame-ID / Epoch CAS
+                if (
+                    self._blackboard is not None
+                    and self._blackboard.plan_epoch == run_epoch
+                    and not early_partial
+                    and not proactive_watch
+                ):
+                    bb_block = self._blackboard.format_for_fast(current_frame_seq=self._frame_seq)
+                    if bb_block:
+                        fast_user_text = bb_block + fast_user_text
+
                 latest_attached = attach_extra_frames[-1] if attach_extra_frames else attach_frame
                 if latest_attached is not None:
                     self._last_visual_seq_seen = latest_attached.seq
                 post_action_stale_note = ""
                 ephemeral_probe = step == 1 and (proactive_watch or early_partial)
+
+                # Mid-task hysteresis block image pruning: prevent multi-MB HTTP upload bloat & 2.3s TTFT spikes
+                max_ctx_imgs = int(self.cfg.agent.max_context_images)
+                if (
+                    max_ctx_imgs > 0
+                    and not ephemeral_probe
+                    and not getattr(self.llm, "_dedup_enabled", False)
+                    and self.memory.stats()["attached_images"] >= max_ctx_imgs
+                ):
+                    self.memory.prune_old_images(keep_recent_frames=max(2, int(self.cfg.agent.prune_keep_images)))
 
                 def _commit_ephemeral_user() -> None:
                     if self.memory.append_user(
@@ -1210,8 +1615,13 @@ class SkyDiveRuntime:
                 raw_chunks: list[str] = []
                 step_results: list[ActionResult] = []
                 cmd_queue: asyncio.Queue[ActionCommand | None] = asyncio.Queue()
+                start_speech_seq = self._final_speech_seq
+                stale_speech_aborted = False
+                timeline_barrier_retry = False
 
                 async def executor_worker() -> None:
+                    nonlocal timeline_barrier_retry
+                    speech_aborted_turn = False
                     while True:
                         cmd = await cmd_queue.get()
                         if cmd is None:
@@ -1223,6 +1633,42 @@ class SkyDiveRuntime:
                                 self._resume_event.set()
                         if self._cancel_event.is_set():
                             continue
+                        if (speech_aborted_turn or stale_speech_aborted) and cmd.verb != "wait":
+                            # Motor Cancel Barrier: live speech arrived during preceding `wait` or mid-TTFT,
+                            # so abort any queued stale action immediately!
+                            res = ActionResult(
+                                command=cmd,
+                                ok=True,
+                                error="aborted_by_live_speech",
+                                elapsed_ms=0.0,
+                                simulated=True,
+                            )
+                            step_results.append(res)
+                            continue
+                        # RUA Commit Barrier: if Async System 2 is actively analyzing a freshly arrived
+                        # Audio-Onset Timeline and System 1 tries to make an irreversible `click`,
+                        # await System 2 briefly (up to 4.5s) and re-ground with its verified Blackboard FIRST!
+                        if (
+                            cmd.verb.lower() in ("click", "double_click")
+                            and self._async_reflect_kind == "audio_onset_timeline"
+                            and self._async_reflect_task is not None
+                            and not self._async_reflect_task.done()
+                        ):
+                            try:
+                                await asyncio.wait_for(asyncio.shield(self._async_reflect_task), timeout=4.5)
+                            except Exception:
+                                pass
+                            if self._blackboard is not None and self._blackboard.plan_epoch == run_epoch:
+                                timeline_barrier_retry = True
+                                res = ActionResult(
+                                    command=cmd,
+                                    ok=True,
+                                    error="reground_with_timeline_blackboard",
+                                    elapsed_ms=0.0,
+                                    simulated=True,
+                                )
+                                step_results.append(res)
+                                continue
                         if early_partial and cmd.verb.lower() not in _EARLY_PARTIAL_SAFE_VERBS:
                             res = ActionResult(
                                 command=cmd,
@@ -1236,37 +1682,33 @@ class SkyDiveRuntime:
                         await self._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
                         if cmd.verb == "wait":
                             # Event-driven interruptible wait:
-                            # - Wakes immediately (<1ms) when live speech arrives.
-                            # - For visual animations, collects a compact multi-frame motion burst rather than aborting on 1 frame.
+                            # - Wakes immediately (<1ms) when live speech arrives (activating Motor Cancel Barrier).
+                            # - Ignores minor visual ticks (<4.5%); wakes on major visual changes (>=4.5%).
                             t_w0 = time.perf_counter()
                             wait_ms = max(50, min(int(cmd.args.get("ms", 500)), 2500))
                             if not self._live_speech_event.is_set() and not self._cancel_event.is_set():
-                                if not self._live_stream_frames and not self._live_stream_notes:
-                                    self._live_stream_event.clear()
+                                self._live_stream_event.clear()
+                                try:
+                                    await asyncio.wait_for(self._live_stream_event.wait(), timeout=wait_ms / 1000.0)
+                                except TimeoutError:
+                                    pass
+                                # If woken by visual motion (not speech), allow up to 180ms coalesce to capture trajectory frames
+                                rem_s = (wait_ms / 1000.0) - (time.perf_counter() - t_w0)
+                                if not self._live_speech_event.is_set() and self._live_stream_frames and rem_s > 0.04:
                                     try:
-                                        await asyncio.wait_for(self._live_stream_event.wait(), timeout=wait_ms / 1000.0)
+                                        await asyncio.wait_for(self._live_speech_event.wait(), timeout=min(0.18, rem_s))
                                     except TimeoutError:
                                         pass
-                                    # If woken by visual motion (not speech), allow up to 180ms coalesce to capture trajectory frames
-                                    rem_s = (wait_ms / 1000.0) - (time.perf_counter() - t_w0)
-                                    if not self._live_speech_event.is_set() and self._live_stream_frames and rem_s > 0.04:
-                                        try:
-                                            await asyncio.wait_for(self._live_speech_event.wait(), timeout=min(0.18, rem_s))
-                                        except TimeoutError:
-                                            pass
-                                elif self._live_stream_frames:
-                                    # Ongoing continuous animation: observe up to min(wait_ms, 550ms), waking instantly on speech
-                                    try:
-                                        await asyncio.wait_for(self._live_speech_event.wait(), timeout=min(wait_ms, 550) / 1000.0)
-                                    except TimeoutError:
-                                        pass
+                            if self._live_speech_event.is_set():
+                                speech_aborted_turn = True
                             res = ActionResult(
                                 command=cmd,
                                 ok=True,
                                 elapsed_ms=(time.perf_counter() - t_w0) * 1000.0,
                             )
                         else:
-                            res = await self.executor.execute(cmd, self._latest_frame)
+                            exec_frame = latest_attached or self._latest_frame
+                            res = await self.executor.execute(cmd, exec_frame)
                         step_results.append(res)
                         await self._emit("action.result", step=step, **res.to_dict())
                         if cmd.verb == "say" and str(cmd.args.get("text", "")).strip():
@@ -1281,10 +1723,15 @@ class SkyDiveRuntime:
                         async for delta in self.llm.stream_fast_action(action_messages):
                             if self._cancel_event.is_set():
                                 break
+                            # In-Flight Speech CAS: if a new final speech utterance arrived WHILE waiting for
+                            # this fast action's TTFT (before any command executed), abort stale action & retry immediately!
+                            if self._final_speech_seq != start_speech_seq and not step_results:
+                                stale_speech_aborted = True
+                                break
                             raw_chunks.append(delta)
                             for cmd in parser.feed(delta):
                                 cmd_queue.put_nowait(cmd)
-                        if not self._cancel_event.is_set():
+                        if not self._cancel_event.is_set() and not stale_speech_aborted:
                             for cmd in parser.flush():
                                 cmd_queue.put_nowait(cmd)
                     cmd_queue.put_nowait(None)
@@ -1376,6 +1823,25 @@ class SkyDiveRuntime:
                     first_summary = next((r.command.raw for r in step_results if r.command.verb != "noop"), "Proactive assist")
                     await self._emit("task.started", goal=f"[Proactive] {first_summary[:80]}", source="screen_watch")
 
+                if stale_speech_aborted or timeline_barrier_retry:
+                    # Stale action was cleanly aborted by Speech CAS or Timeline Commit Barrier;
+                    # immediately re-issue System 1 with the newly arrived live speech or verified Blackboard!
+                    pending_fast_frame = latest_attached or self._latest_frame
+                    pending_fast_summary = (
+                        "Previous speculative action aborted because new live speech arrived — respond to the latest speech NOW."
+                        if stale_speech_aborted
+                        else "Paused click briefly so Async System-2 finished analyzing the Audio-Onset Timeline — read [ASYNC SYSTEM-2 BLACKBOARD] above and click the exact verified target NOW!"
+                    )
+                    from_reflect = False
+                    all_steps.append({
+                        "step": step,
+                        "fast_ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None,
+                        "fast_usage": fast_usage,
+                        "actions": [r.to_dict() for r in step_results],
+                        "reflection": None,
+                    })
+                    continue
+
                 had_gui_action = any(
                     r.command.verb not in ("say", "done", "noop", "escalate", *_OVERLAY_VERBS) for r in step_results
                 )
@@ -1385,8 +1851,16 @@ class SkyDiveRuntime:
                 fast_escalated = any(r.command.verb == "escalate" for r in step_results)
                 if had_gui_action:
                     any_gui_executed_in_task = True
+                    for r in step_results:
+                        if r.command.verb not in ("noop", "wait"):
+                            recent_action_strs.append(f"s{step}: {r.command.raw} ({'ok' if r.ok else r.error})")
+                    if len(recent_action_strs) > 24:
+                        recent_action_strs = recent_action_strs[-24:]
                 if had_gui_action and not is_pure_wait and self.cfg.agent.post_action_settle_ms > 0 and not self.cfg.agent.dry_run:
-                    await asyncio.sleep(self.cfg.agent.post_action_settle_ms / 1000.0)
+                    fast_verbs = {"move", "mouse_down", "mouse_up", "press", "click", "hotkey"}
+                    is_realtime_verb = all(r.command.verb.lower() in fast_verbs for r in step_results)
+                    eff_settle_ms = min(self.cfg.agent.post_action_settle_ms, 45) if (is_realtime_verb and self._fresh_frame_provider is not None) else self.cfg.agent.post_action_settle_ms
+                    await asyncio.sleep(eff_settle_ms / 1000.0)
 
                 post_frame: ScreenFrame | None = None
                 post_frame_fresh = True
@@ -1398,6 +1872,13 @@ class SkyDiveRuntime:
                             f"after_step_{step}",
                             fresh_after=time.time(),
                         )
+                step_visual_diff = (
+                    self._visual_diff_ratio(last_step_jpg, post_frame.jpeg_bytes)
+                    if post_frame is not None
+                    else (0.05 if self._live_stream_frames else 0.0)
+                )
+                if post_frame is not None:
+                    last_step_jpg = post_frame.jpeg_bytes
                 if had_gui_action and not is_pure_wait and not post_frame_fresh:
                     post_action_stale_note = (
                         "IMPORTANT: the post-action screenshot above could NOT be confirmed as fresh "
@@ -1418,9 +1899,10 @@ class SkyDiveRuntime:
                     # Consecutive `wait` steps are normal when observing live motion; allow extended fast observation
                     # while frames are actively changing so slow reflection never interrupts mid-animation.
                     consecutive_waits += 1
+                    stagnant_repeat_count = 0
                     cycle_len = 0
                     active_motion_now = had_live_motion or bool(self._live_stream_frames) or (attach_frame is not None and step > 1)
-                    wait_cap = 16 if (had_live_motion or bool(self._live_stream_frames)) else 8
+                    wait_cap = 24 if (had_live_motion or bool(self._live_stream_frames)) else 10
                     repeated_same_action = consecutive_waits >= wait_cap
                     if active_motion_now and burst_steps >= self.cfg.agent.fast_burst_max_steps - 1 and consecutive_waits < wait_cap:
                         burst_steps = max(1, self.cfg.agent.fast_burst_max_steps - 2)
@@ -1431,16 +1913,46 @@ class SkyDiveRuntime:
                         if len(recent_signatures) > 8:
                             recent_signatures = recent_signatures[-8:]
                     cycle_len = _detect_cycle(recent_signatures) if had_gui_action else 0
-                    repeated_same_action = cycle_len > 0
+                    # H3: Visual-stagnation-aware cycle detection — legitimate 1-step repetitive actions
+                    # (e.g. pressing Enter while printing progresses, tracking a moving target) are NOT stuck
+                    # when the screen is changing; multi-step oscillations (A->B->A->B) still escalate immediately!
+                    if cycle_len >= 2:
+                        repeated_same_action = True
+                    elif cycle_len == 1 and step_visual_diff < 0.015 and not self._live_stream_frames:
+                        stagnant_repeat_count += 1
+                        repeated_same_action = stagnant_repeat_count >= 2
+                    else:
+                        stagnant_repeat_count = 0
+                        repeated_same_action = False
+
+                # H1: Trigger non-blocking background System-2 Blackboard updates while System 1 keeps running!
+                if (
+                    self.cfg.agent.async_reflect
+                    and not proactive_watch
+                    and not early_partial
+                    and (
+                        self._async_reflect_dirty
+                        or (step - self._async_reflect_last_step) >= max(4, int(self.cfg.agent.async_reflect_every_steps))
+                    )
+                ):
+                    _maybe_spawn_async_blackboard("periodic_or_voice", post_frame or self._latest_frame)
 
                 fast_emitted_done = any(r.command.verb == "done" for r in step_results)
+                hit_burst_without_async = (
+                    not self.cfg.agent.async_reflect
+                    and (burst_steps >= max(1, self.cfg.agent.fast_burst_max_steps))
+                )
+                if self.cfg.agent.async_reflect and burst_steps >= max(1, self.cfg.agent.fast_burst_max_steps):
+                    burst_steps = 0
+                    _maybe_spawn_async_blackboard("burst_rollover", post_frame or self._latest_frame)
+
                 fast_stopped = (
                     (not step_results)
                     or fast_emitted_done
                     or fast_escalated
                     or (not had_gui_action)
                     or repeated_same_action
-                    or (burst_steps >= max(1, self.cfg.agent.fast_burst_max_steps))
+                    or hit_burst_without_async
                     or (step >= self.cfg.agent.max_steps_per_task)
                 )
 

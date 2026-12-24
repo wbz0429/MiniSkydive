@@ -79,6 +79,15 @@ active_stream_min_change_ratio = 0.012
 think_frame_interval_ms = 220
 watch_max_edge = 1024
 jpeg_quality = 60
+model_frame_max_edge = 800
+motion_frame_max_edge = 560
+motion_max_frames = 3
+max_context_images = 22
+prune_keep_images = 10
+frame_ring_max_seconds = 12.0
+non_blocking_live_audio = true
+async_reflect = true
+async_reflect_every_steps = 8
 # Streaming partial-speech speculative early action (start safe prep before user finishes speaking)
 early_action_on_partial = true
 early_action_min_chars = 3

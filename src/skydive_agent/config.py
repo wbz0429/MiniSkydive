@@ -65,10 +65,15 @@ class LLMConfig:
     fallback_base_url: str = ""
     fallback_model: str = ""
     fallback_api_key_value: str = ""
+    # Optional heterogeneous slow System 2 model/endpoint (empty = share primary S1 model & KV prefix)
+    reflect_base_url: str = ""
+    reflect_model: str = ""
+    reflect_api_key_value: str = ""
     timeout_s: float = 60.0
     action_max_tokens: int = 768
     reflect_max_tokens: int = 6144
     reflect_reasoning_effort: str = "low"
+    async_reflect_reasoning_effort: str = "none"
     reflect_effort_int: int | None = 25
 
     def api_key(self) -> str | None:
@@ -175,6 +180,18 @@ class AgentConfig:
     think_frame_interval_ms: int = 180
     watch_max_edge: int = 1470
     jpeg_quality: int = 65
+    # Low-latency model vision encoding & mid-task hysteresis image pruning (0 = keep watch_max_edge)
+    model_frame_max_edge: int = 0
+    motion_frame_max_edge: int = 560
+    motion_max_frames: int = 5
+    max_context_images: int = 18
+    prune_keep_images: int = 8
+    # Audio-onset frame ring buffer & non-destructive full-duplex mid-task voice injection
+    frame_ring_max_seconds: float = 12.0
+    non_blocking_live_audio: bool = True
+    # RUA True Async Non-Blocking Dual-Brain + Symbolic World-State Blackboard
+    async_reflect: bool = False
+    async_reflect_every_steps: int = 8
     # Streaming partial-speech speculative early execution
     early_action_on_partial: bool = True
     early_action_min_chars: int = 3
@@ -273,6 +290,12 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         cfg.llm.fallback_model = v
     if v := (os.environ.get("SKYDIVE_FALLBACK_API_TOKEN") or os.environ.get("SKYDIVE_FALLBACK_API_KEY")):
         cfg.llm.fallback_api_key_value = v
+    if v := (os.environ.get("SKYDIVE_REFLECT_API_BASE_URL") or os.environ.get("SKYDIVE_REFLECT_BASE_URL")):
+        cfg.llm.reflect_base_url = v.rstrip("/")
+    if v := (os.environ.get("SKYDIVE_REFLECT_MODEL") or os.environ.get("SKYDIVE_S2_MODEL")):
+        cfg.llm.reflect_model = v.strip()
+    if v := (os.environ.get("SKYDIVE_REFLECT_API_TOKEN") or os.environ.get("SKYDIVE_REFLECT_API_KEY")):
+        cfg.llm.reflect_api_key_value = v
     if v := (os.environ.get("SKYDIVE_ASR_MODE") or os.environ.get("SKYDIVE_DS_ASR_MODE")):
         cfg.asr.mode = v
     if v := os.environ.get("SKYDIVE_LOCAL_ASR_DIR"):

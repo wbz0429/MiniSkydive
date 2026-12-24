@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..actions.bash_tool import BashExecResult
@@ -55,6 +56,68 @@ def parse_proactive_cleanup_json(raw: str) -> ProactiveStateCleanup:
     remaining = as_list(obj.get("remaining_active_watches") or obj.get("remaining_tasks") or obj.get("active_watches"))
     keep = bool(obj["should_keep_watching"]) if "should_keep_watching" in obj else (True if remaining else not bool(obj.get("task_completed", True)))
     return ProactiveStateCleanup(resolved_items=resolved, remaining_active_watches=remaining, should_keep_watching=keep)
+
+
+@dataclass
+class BlackboardState:
+    """RUA Symbolic World-State Blackboard written asynchronously by System 2.
+
+    Tagged with `(base_frame_seq, plan_epoch)` so System 1 can apply Frame-ID / Epoch CAS:
+    symbolic facts & rules stay valid across fast frame updates, while stale pixel hints are
+    flagged for re-grounding on the current live frame.
+    """
+
+    world_state: str = ""
+    active_subgoal: str = ""
+    constraints: list[str] = field(default_factory=list)
+    correction: str = ""
+    task_completed: bool = False
+    base_frame_seq: int = 0
+    plan_epoch: int = 0
+    updated_at: float = field(default_factory=time.time)
+    elapsed_ms: float = 0.0
+    usage: dict[str, Any] = field(default_factory=dict)
+
+    def format_for_fast(self, *, current_frame_seq: int, stale_delta: int = 8) -> str:
+        lines: list[str] = []
+        if self.world_state:
+            lines.append(f"- World state: {self.world_state}")
+        if self.active_subgoal:
+            lines.append(f"- Active subgoal: {self.active_subgoal}")
+        if self.constraints:
+            lines.append("- Active constraints/rules: " + "; ".join(self.constraints[:6]))
+        if self.correction:
+            stale = (current_frame_seq - self.base_frame_seq) > stale_delta
+            if stale:
+                lines.append(
+                    f"- Strategy hint (captured at seq={self.base_frame_seq}, now seq={current_frame_seq}; "
+                    f"re-ground any pixel coordinates on the latest live frame): {self.correction}"
+                )
+            else:
+                lines.append(f"- Immediate course correction: {self.correction}")
+        if not lines:
+            return ""
+        return "[ASYNC SYSTEM-2 BLACKBOARD]\n" + "\n".join(lines) + "\n"
+
+
+def parse_blackboard_json(raw: str, *, base_frame_seq: int, plan_epoch: int) -> BlackboardState:
+    obj = _extract_json_dict(raw)
+    raw_c = obj.get("constraints")
+    if isinstance(raw_c, list):
+        constraints = [str(x).strip() for x in raw_c if str(x).strip()][:6]
+    elif isinstance(raw_c, str) and raw_c.strip():
+        constraints = [raw_c.strip()]
+    else:
+        constraints = []
+    return BlackboardState(
+        world_state=str(obj.get("world_state") or "").strip()[:320],
+        active_subgoal=str(obj.get("active_subgoal") or "").strip()[:240],
+        constraints=constraints,
+        correction=str(obj.get("correction") or "").strip()[:240],
+        task_completed=bool(obj.get("task_completed", False)),
+        base_frame_seq=base_frame_seq,
+        plan_epoch=plan_epoch,
+    )
 
 
 @dataclass
@@ -232,6 +295,118 @@ class PostActionReflector:
         )
         memory.append_assistant(reply, tag=f"state_cleanup_step_{step}_reply")
         return cleanup
+
+    async def evaluate_async_blackboard(
+        self,
+        *,
+        goal: str,
+        step: int,
+        base_frame_seq: int,
+        plan_epoch: int,
+        recent_actions: list[str],
+        recent_voice: list[str],
+        prior_blackboard: BlackboardState | None,
+        snapshot_frame: ScreenFrame | None,
+        timeline_utterance: str = "",
+        timeline_frames: list[tuple[float, str, ScreenFrame]] | None = None,
+    ) -> BlackboardState:
+        """Non-blocking System 2 strategic state updater running on an immutable snapshot.
+
+        Never mutates System 1's shared KV-cache prefix while System 1 is streaming!
+        When `timeline_frames` (anchored at VAD voice onset) are provided, System 2 visually
+        identifies the exact onset / relative-offset target and writes a crisp description onto
+        the Symbolic Blackboard before System 1 needs to act on a later selection view.
+        """
+        prior_txt = (
+            f"Prior blackboard:\n{prior_blackboard.format_for_fast(current_frame_seq=base_frame_seq)}"
+            if prior_blackboard is not None
+            else "Prior blackboard: (none yet)\n"
+        )
+        act_txt = "\n".join(f"- {a}" for a in recent_actions[-10:]) or "- (none)"
+        voice_txt = "\n".join(f"- {v}" for v in recent_voice[-8:]) or "- (none)"
+
+        img_blocks: list[dict[str, Any]] = []
+        timeline_desc = ""
+        if timeline_frames:
+            tl_lines = [
+                f"[AUDIO-VISUAL TIMELINE anchored at VOICE ONSET (t=0.00s) for speech: \"{timeline_utterance}\"]"
+            ]
+            for idx_t, (_, lbl, fr) in enumerate(timeline_frames, 1):
+                tl_lines.append(f"  Image {idx_t}: {lbl}")
+                img_blocks.append({"type": "image_url", "image_url": {"url": fr.data_url()}})
+            timeline_desc = "\n".join(tl_lines) + "\n"
+
+        if snapshot_frame is not None:
+            img_blocks.append({"type": "image_url", "image_url": {"url": snapshot_frame.data_url()}})
+            res_txt = (
+                f"Image {len(img_blocks)}: Current snapshot seq={snapshot_frame.seq} "
+                f"({snapshot_frame.width}x{snapshot_frame.height} px) at {snapshot_frame.ts_str}."
+            )
+        else:
+            res_txt = "No current snapshot screenshot attached."
+
+        tl_instruction = (
+            "IMPORTANT: An AUDIO-VISUAL TIMELINE is attached! Carefully inspect EACH timeline image, identify the exact "
+            "visual subject, object, colors, and distinctive details of the `0.00s AT VOICE ONSET` anchor frame and any "
+            "relative-offset frame referenced by the speech (e.g. previous = 1 transition BEFORE onset, two back = 2 transitions "
+            "BEFORE onset, next = 1 transition AFTER onset, or mid-sentence correction). Write the EXACT visual description "
+            "of the target item into `world_state` and `active_subgoal` so System 1 can pick it accurately!\n"
+            if timeline_frames
+            else ""
+        )
+
+        user_text = (
+            f"Timestamp: {format_ts()}\n"
+            f"Top-level goal:\n{goal}\n\n"
+            f"{prior_txt}"
+            f"Recent System-1 actions (up to step {step}):\n{act_txt}\n"
+            f"Recent live voice utterances heard:\n{voice_txt}\n"
+            f"{timeline_desc}{res_txt}\n\n"
+            f"{tl_instruction}"
+            "Analyze the live goal, visual state, and voice stream. Maintain an accurate symbolic world state "
+            "(tracking rules, entity/target bindings, voice updates, negations/distractors, and progress). "
+            "Return STRICT JSON ONLY with exact keys:\n"
+            '{"world_state": string, "active_subgoal": string, "constraints": [string], "correction": string, "task_completed": boolean}'
+        )
+        user_content: Any = (
+            [{"type": "text", "text": user_text}, *img_blocks] if img_blocks else user_text
+        )
+
+        snapshot_msgs = [
+            {
+                "role": "system",
+                "content": (
+                    "You are the asynchronous System-2 Strategic World-State Tracker for a real-time desktop AI agent. "
+                    "You run in parallel with a fast System-1 motor executor that never pauses. "
+                    "Synthesize concise symbolic world state, active target/rule bindings, and high-level course corrections "
+                    "without inventing unverified pixel locations. Output ONLY one valid JSON object."
+                ),
+            },
+            {"role": "user", "content": user_content},
+        ]
+        async_effort = getattr(getattr(self.llm, "cfg", None), "async_reflect_reasoning_effort", None)
+        try:
+            res: LLMCallResult = await self.llm.reflect_low_thinking(
+                snapshot_msgs,
+                reasoning_effort_override=async_effort,
+            )
+        except TypeError:
+            res = await self.llm.reflect_low_thinking(snapshot_msgs)
+        try:
+            bb = parse_blackboard_json(res.content, base_frame_seq=base_frame_seq, plan_epoch=plan_epoch)
+        except Exception:
+            bb = BlackboardState(
+                world_state=prior_blackboard.world_state if prior_blackboard else "",
+                active_subgoal=prior_blackboard.active_subgoal if prior_blackboard else "",
+                constraints=list(prior_blackboard.constraints) if prior_blackboard else [],
+                correction="",
+                task_completed=False,
+                base_frame_seq=base_frame_seq,
+                plan_epoch=plan_epoch,
+            )
+        bb.elapsed_ms = res.elapsed_ms
+        bb.usage = dict(res.usage)
+        return bb
 
     async def _run_reflect_turn(
         self,

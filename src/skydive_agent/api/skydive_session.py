@@ -1197,6 +1197,8 @@ class SkydiveAppSession:
                 self.latest_app_seq = seq
                 self.latest_app_frame = frame
                 self._last_app_frame_at = time.monotonic()
+                if hasattr(self.runtime, "record_ring_frame"):
+                    self.runtime.record_ring_frame(frame)
             self._frame_ready.set()
             return
 

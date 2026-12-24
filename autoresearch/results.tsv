@@ -1,1 +1,3 @@
 exp_id	commit	branch	models	hypothesis	A1_cups	B1_that	B3_foley	C1_stop	E3_mask	dev5_avg	full13_avg	p50_ttft_ms	kv_hit_pct	status	notes
+exp000	a0c8c81	autoresearch/rua-dual-brain	deepseek-v4-flash	baseline_upstream_maas_turbo	156	131	0	106	104	99.4		2116.7	93.1	BASELINE	mode=ladder,L1,advanced,zh
+exp001	8b163bf	autoresearch/rua-dual-brain	deepseek-v4-flash	H1+H2+H3: RUA async S2 blackboard + timecode onset timeline + non-destructive speech CAS + 800px pruning	73	780	0	164	159	235.2		1302.6	90.7	KEEP	mode=ladder,L1,advanced,zh
