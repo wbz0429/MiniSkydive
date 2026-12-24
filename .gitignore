@@ -16,6 +16,7 @@ app/build/
 
 # Runtime logs, recordings & session history
 runs/
+autoresearch/logs/
 *.log
 .env
 .env.local
