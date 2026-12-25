@@ -1102,7 +1102,8 @@ class SkyDiveRuntime:
             self._speech_utterance_id += 1
             self._current_utterance_partials.clear()
             self._active_speech_onset_ts = onset_ts or time.time()
-            self._last_speech_wall_m = time.monotonic()
+            # Do NOT update `_last_speech_wall_m` on raw VAD energy onset (non-speech sound effects can trip VAD);
+            # update it only once ASR recognizes real non-filler speech (`speech_partial` / `speech_final`).
             if not ag.non_blocking_live_audio and self._state in ("running", "watching"):
                 self.set_soft_pause(True)
             return
@@ -1114,6 +1115,9 @@ class SkyDiveRuntime:
             if kind == "speech_final":
                 self.set_soft_pause(False)
             return
+
+        if len(stripped) >= 2:
+            self._last_speech_wall_m = time.monotonic()
 
         if kind == "speech_partial":
             self._current_utterance_partials.append(cleaned)
@@ -1162,7 +1166,7 @@ class SkyDiveRuntime:
                 self._live_stream_notes.append(f"FINAL LIVE SPEECH (onset {format_ts(eff_onset)}): {voice_display}")
                 if len(self._live_stream_notes) > 8:
                     self._live_stream_notes = self._live_stream_notes[-8:]
-                if timeline or not _is_urgent_interrupt_partial(cleaned):
+                if timeline or (len(stripped) >= 12 and not _is_urgent_interrupt_partial(cleaned)):
                     self._async_reflect_dirty = True
                 # Only trigger the emergency Motor Cancel Barrier if the final utterance is NOT an explicit
                 # continuation/negated-stop phrase (e.g. '不要停继续', 'keep going') — still logged in stream notes!
@@ -1308,7 +1312,12 @@ class SkyDiveRuntime:
                 self._live_stream_frames.append(frame)
                 if len(self._live_stream_frames) > 24:
                     self._live_stream_frames = self._live_stream_frames[-24:]
-            if change_ratio >= 0.015:
+            # Audio-visual attention gating: during active real speech (<12s since transcribed speech),
+            # require >=3.0% visual change so subtle waveform/subtitle/progress animations never flood turns
+            # or thrash KV cache (`C1 Stop`). On silent visual tasks, 1.5% wakes crisply on subtle reveals (`A1 Cups`).
+            in_voice_window = (time.monotonic() - self._last_speech_wall_m) < 12.0
+            vis_wake_thresh = 0.030 if in_voice_window else 0.015
+            if change_ratio >= vis_wake_thresh:
                 self._live_stream_notes.append(f"Live screen changed ({change_ratio * 100:.1f}%, seq={frame.seq})")
                 wake_needed = True
         if len(self._live_stream_notes) > 8:
@@ -2140,14 +2149,16 @@ class SkyDiveRuntime:
                                         or self._hover_servo.is_tracking
                                         or self._hover_servo.is_armed
                                     )
+                                    in_voice_window = (time.monotonic() - self._last_speech_wall_m) < 12.0
                                     if (
                                         self.cfg.agent.wait_coalesce_ms == 0
                                         and not servo_suppressing
+                                        and (not in_voice_window or wait_ms <= 300)
                                         and latest_attached is not None
                                         and self._frame_ring
                                     ):
                                         newest_fr = self._frame_ring[-1]
-                                        min_diff = 0.03 if wait_ms <= 300 else 0.015
+                                        min_diff = 0.03 if (wait_ms <= 300 or in_voice_window) else 0.015
                                         if (
                                             newest_fr.ts > latest_attached.ts + 0.25
                                             and self._visual_diff_ratio(latest_attached.jpeg_bytes, newest_fr.jpeg_bytes) >= min_diff
@@ -2699,16 +2710,26 @@ class SkyDiveRuntime:
                         stagnant_repeat_count = 0
                         repeated_same_action = False
 
-                # H1: Trigger non-blocking background System-2 Blackboard updates periodically (rate-limited so
-                # MaaS bandwidth stays uncongested for sub-second System 1 responses!)
+                # H1: Trigger non-blocking background System-2 Blackboard updates either periodically OR immediately
+                # after a substantial voice instruction/constraint arrives (`_async_reflect_dirty`, rate-limited >=2 steps).
+                voice_bb_due = (
+                    self._async_reflect_dirty
+                    and not self._servo.active
+                    and not self._hover_servo.is_tracking
+                    and (step - self._async_reflect_last_step) >= 6
+                )
+                periodic_bb_due = (step - self._async_reflect_last_step) >= max(4, int(self.cfg.agent.async_reflect_every_steps))
                 if (
                     self.cfg.agent.async_reflect
                     and not proactive_watch
                     and not early_partial
                     and not speech_interrupted_fast
-                    and (step - self._async_reflect_last_step) >= max(4, int(self.cfg.agent.async_reflect_every_steps))
+                    and (voice_bb_due or periodic_bb_due)
                 ):
-                    _maybe_spawn_async_blackboard("periodic", post_frame or self._latest_frame)
+                    _maybe_spawn_async_blackboard(
+                        "voice_update" if voice_bb_due else "periodic",
+                        post_frame or self._latest_frame,
+                    )
 
                 fast_emitted_done = any(r.command.verb == "done" for r in step_results)
                 # In async_reflect mode, never freeze for 4s in synchronous reflection on a stray mid-task `noop`:

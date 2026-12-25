@@ -224,6 +224,11 @@ class UnifiedDualModeLLM:
             return False
         return True
 
+    @staticmethod
+    def _is_non_vllm_model(model_name: str) -> bool:
+        low = (model_name or "").strip().lower()
+        return low.startswith(("gpt-", "o1", "o3", "o4", "claude-", "gemini-"))
+
     def build_fast_action_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self.cfg.model,
@@ -237,8 +242,8 @@ class UnifiedDualModeLLM:
         # truly skip thinking (cuts latency from ~3.5s -> ~0.88s) in addition to vLLM chat_template_kwargs.
         d = (self.cfg.dialect or "").strip().lower()
         if d not in ("gemini", "gemini_live", "openai_realtime"):
-            payload["reasoning_effort"] = "none"
-        if self._supports_template_kwargs():
+            payload["reasoning_effort"] = "low" if "sol" in (self.cfg.model or "").lower() else "none"
+        if self._supports_template_kwargs() and not self._is_non_vllm_model(self.cfg.model):
             template_kwargs: dict[str, Any] = {"enable_thinking": False}
             if d == "deepseek":
                 template_kwargs["thinking_mode"] = "chat"
@@ -250,20 +255,24 @@ class UnifiedDualModeLLM:
         messages: list[dict[str, Any]],
         *,
         reasoning_effort_override: str | None = None,
+        max_tokens_override: int | None = None,
     ) -> dict[str, Any]:
+        reflect_model = self._reflect_model_name()
         effort = (reasoning_effort_override if reasoning_effort_override is not None else self.cfg.reflect_reasoning_effort).strip().lower()
+        if "sol" in reflect_model.lower() and effort == "none":
+            effort = "low"
         payload: dict[str, Any] = {
-            "model": self._reflect_model_name(),
+            "model": reflect_model,
             "messages": messages,
             "stream": False,
             "temperature": 0.2,
-            "max_tokens": self.cfg.reflect_max_tokens,
+            "max_tokens": int(max_tokens_override) if max_tokens_override is not None else self.cfg.reflect_max_tokens,
             "response_format": {"type": "json_object"},
         }
         d = (self.cfg.dialect or "").strip().lower()
         if d not in ("gemini", "gemini_live", "openai_realtime"):
             payload["reasoning_effort"] = effort
-        if self._supports_template_kwargs():
+        if self._supports_template_kwargs() and not self._is_non_vllm_model(reflect_model):
             if effort == "none":
                 template_kwargs: dict[str, Any] = {"enable_thinking": False}
                 if d == "deepseek":
@@ -358,6 +367,7 @@ class UnifiedDualModeLLM:
         messages: list[dict[str, Any]],
         *,
         reasoning_effort_override: str | None = None,
+        max_tokens_override: int | None = None,
     ) -> LLMCallResult:
         await self._ensure_dedup_probe()
         t0 = time.perf_counter()
@@ -371,7 +381,11 @@ class UnifiedDualModeLLM:
                 wire_msgs, newly_sent = messages, []
             else:
                 wire_msgs, newly_sent = self._compress_images(messages, force_upload_keys=force_keys)
-            payload = self.build_low_reflect_payload(wire_msgs, reasoning_effort_override=reasoning_effort_override)
+            payload = self.build_low_reflect_payload(
+                wire_msgs,
+                reasoning_effort_override=reasoning_effort_override,
+                max_tokens_override=max_tokens_override,
+            )
             try:
                 resp = await self._client.post(ep_url, headers=ep_headers, json=payload)
             except (

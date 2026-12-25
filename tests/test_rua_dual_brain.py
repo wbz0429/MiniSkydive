@@ -335,9 +335,9 @@ def test_continuous_stream_gate_and_negated_speech_non_interrupt(tmp_path: Path)
         rt._active_task = asyncio.create_task(asyncio.sleep(10.0))
         try:
             await rt.on_live_audio_event("speech_start", onset_ts=t0 + 0.9)
-            assert rt._is_continuous_visual_stream() is False
             rt._live_speech_event.clear()
             await rt.on_live_audio_event("speech_final", text="小诺别停继续打印", onset_ts=t0 + 0.9)
+            assert rt._is_continuous_visual_stream() is False
             assert rt._live_speech_event.is_set() is False
             assert any("小诺别停继续打印" in n for n in rt._live_stream_notes)
 
@@ -513,3 +513,63 @@ def test_client_retries_transient_read_error(monkeypatch):
         assert calls["n"] == 2
 
     asyncio.run(_run())
+
+
+def test_audio_visual_attention_gating_ignores_raw_vad_noise(tmp_path):
+    """Raw VAD speech_start noise blips do not flip voice-window gating; real transcribed speech raises wake to 3%."""
+    cfg = AppConfig()
+    cfg.context.runs_dir = str(tmp_path)
+    cfg.context.persistent_desktop_memory = False
+    cfg.agent.dry_run = True
+
+    class _NoopLLM:
+        last_usage: dict[str, Any] = {}
+        last_ttft_ms: float | None = None
+
+        async def stream_fast_action(self, messages):
+            yield "noop"
+
+        async def reflect_low_thinking(self, messages):
+            return LLMCallResult(content='{"task_completed": true, "should_continue": false, "next_action_plan": ""}')
+
+        async def aclose(self):
+            pass
+
+    async def _run():
+        rt = SkyDiveRuntime(cfg, llm=_NoopLLM())
+        rt._last_speech_wall_m = 0.0
+        f1 = _solid_frame((30, 30, 30), seq=1, ts=100.0)
+        f2 = _solid_frame((45, 45, 45), seq=2, ts=100.5)
+
+        # Raw VAD noise onset (e.g. non-speech sound effect) must NOT activate voice window
+        await rt.on_live_audio_event("speech_start", onset_ts=100.0)
+        assert rt._last_speech_wall_m == 0.0
+        rt._live_stream_event.clear()
+        rt.push_live_stream_update(frame=f1, change_ratio=0.018)
+        assert rt._live_stream_event.is_set()
+
+        # Real transcribed speech activates 12s voice window -> 2.0% UI animation does NOT wake, 3.5% DOES wake
+        rt._state = "running"
+        await rt.on_live_audio_event("speech_partial", text="小诺别停继续打印")
+        assert rt._last_speech_wall_m > 0.0
+        rt._live_stream_event.clear()
+        rt.push_live_stream_update(frame=f1, change_ratio=0.020)
+        assert not rt._live_stream_event.is_set()
+        rt.push_live_stream_update(frame=f2, change_ratio=0.035)
+        assert rt._live_stream_event.is_set()
+        rt._state = "idle"
+        await rt.aclose()
+
+    asyncio.run(_run())
+
+
+def test_heterogeneous_gpt_reflect_payload_omits_vllm_kwargs():
+    """Heterogeneous GPT System-2 model omits vLLM-only chat_template_kwargs cleanly."""
+    cfg = LLMConfig(dialect="deepseek", model="deepseek-v4-flash", reflect_model="gpt-6.1-terra")
+    llm = UnifiedDualModeLLM(cfg)
+    p_fast = llm.build_fast_action_payload([{"role": "user", "content": "hi"}])
+    p_slow = llm.build_low_reflect_payload([{"role": "user", "content": "hi"}], reasoning_effort_override="low")
+    assert "chat_template_kwargs" in p_fast
+    assert p_slow["model"] == "gpt-6.1-terra"
+    assert p_slow["reasoning_effort"] == "low"
+    assert "chat_template_kwargs" not in p_slow

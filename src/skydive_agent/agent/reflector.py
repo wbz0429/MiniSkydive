@@ -85,7 +85,7 @@ class BlackboardState:
         if self.active_subgoal:
             lines.append(f"- Active subgoal: {self.active_subgoal}")
         if self.constraints:
-            lines.append("- Active constraints/rules: " + "; ".join(self.constraints[:6]))
+            lines.append("- Active constraints/rules: " + "; ".join(self.constraints[:10]))
         if self.correction:
             stale = (current_frame_seq - self.base_frame_seq) > stale_delta
             if stale:
@@ -104,16 +104,16 @@ def parse_blackboard_json(raw: str, *, base_frame_seq: int, plan_epoch: int) -> 
     obj = _extract_json_dict(raw)
     raw_c = obj.get("constraints")
     if isinstance(raw_c, list):
-        constraints = [str(x).strip() for x in raw_c if str(x).strip()][:6]
+        constraints = [str(x).strip() for x in raw_c if str(x).strip()][:10]
     elif isinstance(raw_c, str) and raw_c.strip():
         constraints = [raw_c.strip()]
     else:
         constraints = []
     return BlackboardState(
-        world_state=str(obj.get("world_state") or "").strip()[:320],
-        active_subgoal=str(obj.get("active_subgoal") or "").strip()[:240],
+        world_state=str(obj.get("world_state") or "").strip()[:640],
+        active_subgoal=str(obj.get("active_subgoal") or "").strip()[:360],
         constraints=constraints,
-        correction=str(obj.get("correction") or "").strip()[:240],
+        correction=str(obj.get("correction") or "").strip()[:360],
         task_completed=bool(obj.get("task_completed", False)),
         base_frame_seq=base_frame_seq,
         plan_epoch=plan_epoch,
@@ -365,12 +365,18 @@ class PostActionReflector:
             f"{tl_instruction}"
             "Analyze the live goal, visual state, and voice stream. Maintain an accurate symbolic world state "
             "(tracking rules, entity/target bindings, voice updates, negations/distractors, and progress). "
+            "STRUCTURED DATA & MULTI-CONSTRAINT ALIGNMENT: When the screen contains a spreadsheet/table, form, "
+            "schedule grid, or entity-to-target mapping, ALWAYS verify exact row/column headers & order directly "
+            "from the screenshot (do NOT assume source list order matches destination sheet order!), preserve existing "
+            "row/column labels, explicitly solve all active constraints/voice overrides (swaps, budget edits, formulas, "
+            "stage/slot conflicts), and write the EXACT resolved mapping (e.g. `Row2(Name)=B2,C2,D2`, `Slot->Entity`, "
+            "`Person->Order`) into `world_state` and `constraints` so System 1 never misaligns a cell or rule! "
             "PHYSICAL LATENCY LAW (~0.9s VLM RTT): Human instructions for timed visual cues often say 'don't press during "
             "preparation/Get-Ready, press on GO/NOW' assuming a 150ms human reflex. Because our vision-to-key pipeline takes "
             "~0.9s, pressing the instant a preparation/Get-Ready cue appears actually lands ~0.9s later right inside the GO/NOW "
             "window (whereas waiting for GO/NOW arrives ~1.5s late!). NEVER write 'wait for NOW/GO/impact' or "
             "'不要提前按键/等落地/等现在配音/动作发生瞬间' — ALWAYS write '看到准备/预备动作就立刻提前按键（不等待现在配音或落地瞬间），且不重复按同一事件'!\n"
-            "Return STRICT JSON ONLY with exact keys:\n"
+            "Return STRICT JSON ONLY (ultra-concise, <=100 words total) with exact keys:\n"
             '{"world_state": string, "active_subgoal": string, "constraints": [string], "correction": string, "task_completed": boolean}'
         )
         user_content: Any = (
@@ -394,11 +400,13 @@ class PostActionReflector:
             },
             {"role": "user", "content": user_content},
         ]
-        async_effort = getattr(getattr(self.llm, "cfg", None), "async_reflect_reasoning_effort", None)
+        llm_cfg = getattr(self.llm, "cfg", None)
+        async_effort = getattr(llm_cfg, "async_reflect_reasoning_effort", None)
         try:
             res: LLMCallResult = await self.llm.reflect_low_thinking(
                 snapshot_msgs,
                 reasoning_effort_override=async_effort,
+                max_tokens_override=384,
             )
         except TypeError:
             res = await self.llm.reflect_low_thinking(snapshot_msgs)
