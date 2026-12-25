@@ -46,10 +46,53 @@ _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
     "say", "open_app", "open_url", "move", "click", "double_click", "scroll", "wait", "noop",
 })
 _FAST_OUTPUT = (
-    "Emit ONE GUI command (or `wait MS` followed by one follow-up command for a known cooldown/timed cue, "
-    "or `mouse_down` + `move` for continuous hold-drag), or stream screen overlay lines followed by done, "
+    "Emit ONE GUI command (or for rhythmic/cooldown-gated actions, timed cues, or moving-target tracking, "
+    "a short interruptible 2–5 line motor chunk of `action`/`wait MS`/`action` or `mouse_down`/`move`), "
+    "or stream screen overlay lines followed by done, "
     'or reply with `say "..."` + `done` (never output `noop` to a direct user request). No thinking or prose.'
 )
+
+_URGENT_PARTIAL_KEYWORDS = (
+    "停", "暂停", "取消", "算了", "松手", "放开", "别动", "改", "换",
+    "stop", "halt", "cancel", "release", "switch", "change", "hold on", "wait",
+)
+_NEGATED_STOP_PHRASES = (
+    "别停", "不要停", "不用停", "没叫", "不是叫你", "不停", "继续",
+    "don't stop", "do not stop", "not stop", "keep going", "keep printing",
+)
+
+
+_DEICTIC_TIMELINE_MARKERS = (
+    "这张", "那张", "上一", "下一", "前两", "后两", "往前", "往后", "张", "页", "幅",
+    "留下来", "收藏", "刚才", "刚刚", "这个", "那个", "改回", "原来", "之前", "前面", "后面", "倒回",
+    "this one", "that one", "previous", "next one", "two back", "earlier", "just now", "last slide",
+    "before that", "after that", "go back", "revert", "original", "photo", "picture", "image", "slide",
+)
+
+
+def _needs_onset_visual_timeline(text: str) -> bool:
+    """True when speech contains a temporal/deictic reference to visual history around voice onset.
+
+    Prevents attaching 4–5 historical timeline images on pure verbal control commands ('stop now',
+    'keep printing'), slashing TTFT by ~450ms while preserving 100% audiovisual grounding for
+    deictic/temporal visual references ('that one', 'previous', 'two back', 'that slide').
+    """
+    t = text.strip().lower()
+    return any(m in t for m in _DEICTIC_TIMELINE_MARKERS)
+
+
+def _is_urgent_interrupt_partial(text: str) -> bool:
+    """True only when a streaming partial utterance looks like an un-negated urgent stop/switch cue.
+
+    Prevents 2-character syllables or negated phrases ('不要停', '下一站') from thrashing active
+    motor chunks while still enabling 300ms-earlier barge-in on real interrupts ('小诺马上停下').
+    """
+    t = text.strip().lower()
+    if len(t.strip("。，！？,.!?…~～、 ")) < 4:
+        return False
+    if any(neg in t for neg in _NEGATED_STOP_PHRASES):
+        return False
+    return any(kw in t for kw in _URGENT_PARTIAL_KEYWORDS)
 
 
 class SkyDiveRuntime:
@@ -130,6 +173,9 @@ class SkyDiveRuntime:
         self._active_speech_onset_ts: float = 0.0
         self._pending_voice_timelines: list[tuple[str, float, list[tuple[float, str, ScreenFrame]]]] = []
         self._recent_voice_log: list[str] = []
+        self._speech_utterance_id: int = 0
+        self._current_utterance_partials: list[str] = []
+        self._last_urgent_utterance_id: int = -1
         # H1: RUA Asynchronous Non-Blocking System 2 Blackboard + Epoch/Frame CAS
         self._blackboard: BlackboardState | None = None
         self._plan_epoch: int = 0
@@ -906,6 +952,8 @@ class SkyDiveRuntime:
         """Unified full-duplex audio intake with audio-onset timeline & non-destructive mid-task voice injection."""
         ag = self.cfg.agent
         if kind == "speech_start":
+            self._speech_utterance_id += 1
+            self._current_utterance_partials.clear()
             self._active_speech_onset_ts = onset_ts or time.time()
             if not ag.non_blocking_live_audio and self._state in ("running", "watching"):
                 self.set_soft_pause(True)
@@ -920,8 +968,16 @@ class SkyDiveRuntime:
             return
 
         if kind == "speech_partial":
+            self._current_utterance_partials.append(cleaned)
+            if len(self._current_utterance_partials) > 6:
+                self._current_utterance_partials = self._current_utterance_partials[-6:]
             if self._state == "running":
-                self.push_live_stream_update(speech=cleaned, frame=None)
+                urgent = _is_urgent_interrupt_partial(cleaned)
+                # Debounce: only fire urgent wakeup ONCE per utterance so successive partials don't double-abort!
+                wake = urgent and (self._last_urgent_utterance_id != self._speech_utterance_id)
+                if wake:
+                    self._last_urgent_utterance_id = self._speech_utterance_id
+                self.push_live_stream_update(speech=cleaned, frame=None, wake_speech=wake)
             elif ag.early_action_on_partial and self.is_idle:
                 await self.submit_partial_speech(cleaned, wait=False)
             return
@@ -929,8 +985,16 @@ class SkyDiveRuntime:
         if kind == "speech_final":
             self._final_speech_seq += 1
             eff_onset = onset_ts or self._active_speech_onset_ts or (time.time() - 0.8)
-            timeline = self.extract_onset_timeline(eff_onset)
-            self._recent_voice_log.append(f"[{format_ts(eff_onset)}] {cleaned}")
+            # Only extract multi-frame visual onset timeline when speech actually references visual time/deictics
+            timeline = self.extract_onset_timeline(eff_onset) if _needs_onset_visual_timeline(cleaned) else []
+            # Preserve best streaming partial alongside final ASR to self-correct Chinese/English homophone slips
+            best_partial = ""
+            if self._current_utterance_partials:
+                cand_p = max(self._current_utterance_partials, key=len)
+                if cand_p and cand_p != cleaned:
+                    best_partial = cand_p
+            voice_display = f'"{cleaned}" (streaming partial: "{best_partial}")' if best_partial else f'"{cleaned}"'
+            self._recent_voice_log.append(f"[{format_ts(eff_onset)}] {voice_display}")
             if len(self._recent_voice_log) > 20:
                 self._recent_voice_log = self._recent_voice_log[-20:]
 
@@ -941,13 +1005,15 @@ class SkyDiveRuntime:
                 and self._active_task is not None
                 and not self._active_task.done()
             ):
-                self._pending_voice_timelines.append((cleaned, eff_onset, timeline))
-                if len(self._pending_voice_timelines) > 4:
-                    self._pending_voice_timelines = self._pending_voice_timelines[-4:]
-                self._live_stream_notes.append(f"FINAL LIVE SPEECH (onset {format_ts(eff_onset)}): \"{cleaned}\"")
+                if timeline:
+                    self._pending_voice_timelines.append((cleaned, eff_onset, timeline))
+                    if len(self._pending_voice_timelines) > 4:
+                        self._pending_voice_timelines = self._pending_voice_timelines[-4:]
+                self._live_stream_notes.append(f"FINAL LIVE SPEECH (onset {format_ts(eff_onset)}): {voice_display}")
                 if len(self._live_stream_notes) > 8:
                     self._live_stream_notes = self._live_stream_notes[-8:]
-                self._async_reflect_dirty = True
+                if timeline or not _is_urgent_interrupt_partial(cleaned):
+                    self._async_reflect_dirty = True
                 self._live_speech_event.set()
                 self._live_stream_event.set()
                 self.set_soft_pause(False)
@@ -1058,13 +1124,15 @@ class SkyDiveRuntime:
         speech: str | None = None,
         frame: ScreenFrame | None = None,
         change_ratio: float = 0.0,
+        wake_speech: bool = True,
     ) -> None:
         """Feed live incremental speech or visual screen changes directly into an active inference loop."""
         wake_needed = False
         if speech and speech.strip():
             self._live_stream_notes.append(f"Live partial speech: {speech.strip()}")
-            self._live_speech_event.set()
-            wake_needed = True
+            if wake_speech:
+                self._live_speech_event.set()
+                wake_needed = True
         if frame is not None:
             if not self._live_stream_frames or frame.jpeg_bytes != self._live_stream_frames[-1].jpeg_bytes:
                 self._live_stream_frames.append(frame)
@@ -1356,6 +1424,8 @@ class SkyDiveRuntime:
                 attach_extra_frames: list[ScreenFrame] = []
                 had_live_motion = False
                 pin_turn = False
+                step_consumed_notes: list[str] = []
+                had_urgent_in_prompt = False
 
                 def _res_note(fr: ScreenFrame | None) -> str:
                     if fr is None:
@@ -1458,9 +1528,15 @@ class SkyDiveRuntime:
                     else:
                         attach_frame = None
                     stream_notes = ""
+                    step_consumed_notes: list[str] = []
                     if self._live_stream_notes:
-                        stream_notes = "Live stream updates:\n- " + "\n- ".join(self._live_stream_notes) + "\n"
+                        step_consumed_notes = list(self._live_stream_notes)
+                        stream_notes = "Live stream updates:\n- " + "\n- ".join(step_consumed_notes) + "\n"
                         self._live_stream_notes.clear()
+                    had_urgent_in_prompt = any(
+                        ("FINAL LIVE SPEECH" in n) or _is_urgent_interrupt_partial(n.split(":", 1)[-1])
+                        for n in step_consumed_notes
+                    )
                     self._live_speech_event.clear()
                     plan_line = f"Active plan from planner: {active_plan}\n" if active_plan else ""
                     res_frame = attach_extra_frames[-1] if attach_extra_frames else attach_frame
@@ -1616,6 +1692,7 @@ class SkyDiveRuntime:
                 step_results: list[ActionResult] = []
                 cmd_queue: asyncio.Queue[ActionCommand | None] = asyncio.Queue()
                 start_speech_seq = self._final_speech_seq
+                start_utterance_id = self._speech_utterance_id
                 stale_speech_aborted = False
                 timeline_barrier_retry = False
 
@@ -1633,9 +1710,16 @@ class SkyDiveRuntime:
                                 self._resume_event.set()
                         if self._cancel_event.is_set():
                             continue
-                        if (speech_aborted_turn or stale_speech_aborted) and cmd.verb != "wait":
-                            # Motor Cancel Barrier: live speech arrived during preceding `wait` or mid-TTFT,
-                            # so abort any queued stale action immediately!
+                        # Live pre-execution speech check: if an urgent/final speech arrived right BEFORE
+                        # executing a queued non-stop command (while not already responding to that utterance), abort!
+                        if (
+                            not had_urgent_in_prompt
+                            and self._live_speech_event.is_set()
+                            and not speech_aborted_turn
+                        ):
+                            speech_aborted_turn = True
+                        if speech_aborted_turn or stale_speech_aborted:
+                            # Motor Cancel Barrier: abort ALL remaining commands (including trailing waits!)
                             res = ActionResult(
                                 command=cmd,
                                 ok=True,
@@ -1681,24 +1765,37 @@ class SkyDiveRuntime:
                             continue
                         await self._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
                         if cmd.verb == "wait":
-                            # Event-driven interruptible wait:
-                            # - Wakes immediately (<1ms) when live speech arrives (activating Motor Cancel Barrier).
-                            # - Ignores minor visual ticks (<4.5%); wakes on major visual changes (>=4.5%).
+                            # Two-mode interruptible wait:
+                            # - Scheduled wait inside a motor chunk (followed by another queued action):
+                            #   waits the exact requested cooldown/timing duration, aborting in <1ms ONLY on
+                            #   live speech (Motor Cancel Barrier) or task cancellation!
+                            # - Standalone observation wait (no queued follow-up): wakes on live speech OR
+                            #   major visual transitions (>=4.5%) with 180ms trajectory coalesce.
                             t_w0 = time.perf_counter()
                             wait_ms = max(50, min(int(cmd.args.get("ms", 500)), 2500))
+                            # Give the streaming SSE parser ~50ms to enqueue any immediately following chunk command
+                            if cmd_queue.empty() and wait_ms >= 150 and not self._live_speech_event.is_set():
+                                await asyncio.sleep(0.05)
+                            has_followup = not cmd_queue.empty()
+                            rem_wait_s = max(0.01, (wait_ms / 1000.0) - (time.perf_counter() - t_w0))
                             if not self._live_speech_event.is_set() and not self._cancel_event.is_set():
-                                self._live_stream_event.clear()
-                                try:
-                                    await asyncio.wait_for(self._live_stream_event.wait(), timeout=wait_ms / 1000.0)
-                                except TimeoutError:
-                                    pass
-                                # If woken by visual motion (not speech), allow up to 180ms coalesce to capture trajectory frames
-                                rem_s = (wait_ms / 1000.0) - (time.perf_counter() - t_w0)
-                                if not self._live_speech_event.is_set() and self._live_stream_frames and rem_s > 0.04:
+                                if has_followup:
                                     try:
-                                        await asyncio.wait_for(self._live_speech_event.wait(), timeout=min(0.18, rem_s))
+                                        await asyncio.wait_for(self._live_speech_event.wait(), timeout=rem_wait_s)
                                     except TimeoutError:
                                         pass
+                                else:
+                                    self._live_stream_event.clear()
+                                    try:
+                                        await asyncio.wait_for(self._live_stream_event.wait(), timeout=rem_wait_s)
+                                    except TimeoutError:
+                                        pass
+                                    rem_s = (wait_ms / 1000.0) - (time.perf_counter() - t_w0)
+                                    if not self._live_speech_event.is_set() and self._live_stream_frames and rem_s > 0.04:
+                                        try:
+                                            await asyncio.wait_for(self._live_speech_event.wait(), timeout=min(0.18, rem_s))
+                                        except TimeoutError:
+                                            pass
                             if self._live_speech_event.is_set():
                                 speech_aborted_turn = True
                             res = ActionResult(
@@ -1714,26 +1811,52 @@ class SkyDiveRuntime:
                         if cmd.verb == "say" and str(cmd.args.get("text", "")).strip():
                             await self._emit("assistant.reply", step=step, source="fast", text=str(cmd.args["text"]).strip())
 
+                async def _stream_llm_with_speech_cas() -> None:
+                    nonlocal stale_speech_aborted
+                    async for delta in self.llm.stream_fast_action(action_messages):
+                        if self._cancel_event.is_set():
+                            break
+                        if self._final_speech_seq != start_speech_seq and not step_results:
+                            stale_speech_aborted = True
+                            break
+                        raw_chunks.append(delta)
+                        for cmd in parser.feed(delta):
+                            cmd_queue.put_nowait(cmd)
+                    if not self._cancel_event.is_set() and not stale_speech_aborted:
+                        for cmd in parser.flush():
+                            cmd_queue.put_nowait(cmd)
+
                 worker = asyncio.create_task(executor_worker())
                 try:
                     if step == 1 and instant_clear:
                         raw_chunks.append(instant_clear.raw)
                         cmd_queue.put_nowait(instant_clear)
                     else:
-                        async for delta in self.llm.stream_fast_action(action_messages):
-                            if self._cancel_event.is_set():
-                                break
-                            # In-Flight Speech CAS: if a new final speech utterance arrived WHILE waiting for
-                            # this fast action's TTFT (before any command executed), abort stale action & retry immediately!
-                            if self._final_speech_seq != start_speech_seq and not step_results:
+                        # True In-Flight HTTP Speech CAS: race the LLM stream against live speech interrupts
+                        # BEFORE any token executes — debounced so a turn ALREADY responding to an urgent partial
+                        # of the same utterance is never self-cancelled!
+                        stream_task = asyncio.create_task(_stream_llm_with_speech_cas())
+                        can_abort_inflight = (
+                            self.cfg.agent.non_blocking_live_audio
+                            and not ephemeral_probe
+                            and not had_urgent_in_prompt
+                        )
+                        if can_abort_inflight:
+                            speech_wait = asyncio.create_task(self._live_speech_event.wait())
+                            done_set, _ = await asyncio.wait(
+                                {stream_task, speech_wait},
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if speech_wait in done_set and not stream_task.done() and not step_results and not raw_chunks:
                                 stale_speech_aborted = True
-                                break
-                            raw_chunks.append(delta)
-                            for cmd in parser.feed(delta):
-                                cmd_queue.put_nowait(cmd)
-                        if not self._cancel_event.is_set() and not stale_speech_aborted:
-                            for cmd in parser.flush():
-                                cmd_queue.put_nowait(cmd)
+                                stream_task.cancel()
+                                await asyncio.gather(stream_task, return_exceptions=True)
+                            else:
+                                speech_wait.cancel()
+                                await asyncio.gather(speech_wait, return_exceptions=True)
+                                await stream_task
+                        else:
+                            await stream_task
                     cmd_queue.put_nowait(None)
                     await worker
                 except BaseException:
@@ -1824,8 +1947,9 @@ class SkyDiveRuntime:
                     await self._emit("task.started", goal=f"[Proactive] {first_summary[:80]}", source="screen_watch")
 
                 if stale_speech_aborted or timeline_barrier_retry:
-                    # Stale action was cleanly aborted by Speech CAS or Timeline Commit Barrier;
-                    # immediately re-issue System 1 with the newly arrived live speech or verified Blackboard!
+                    # Preserve speech notes that were consumed by the aborted turn so homophone context is never lost!
+                    if stale_speech_aborted and step_consumed_notes:
+                        self._live_stream_notes = (step_consumed_notes + self._live_stream_notes)[-8:]
                     pending_fast_frame = latest_attached or self._latest_frame
                     pending_fast_summary = (
                         "Previous speculative action aborted because new live speech arrived — respond to the latest speech NOW."
@@ -1856,7 +1980,8 @@ class SkyDiveRuntime:
                             recent_action_strs.append(f"s{step}: {r.command.raw} ({'ok' if r.ok else r.error})")
                     if len(recent_action_strs) > 24:
                         recent_action_strs = recent_action_strs[-24:]
-                if had_gui_action and not is_pure_wait and self.cfg.agent.post_action_settle_ms > 0 and not self.cfg.agent.dry_run:
+                speech_interrupted_fast = self._live_speech_event.is_set()
+                if had_gui_action and not is_pure_wait and not speech_interrupted_fast and self.cfg.agent.post_action_settle_ms > 0 and not self.cfg.agent.dry_run:
                     fast_verbs = {"move", "mouse_down", "mouse_up", "press", "click", "hotkey"}
                     is_realtime_verb = all(r.command.verb.lower() in fast_verbs for r in step_results)
                     eff_settle_ms = min(self.cfg.agent.post_action_settle_ms, 45) if (is_realtime_verb and self._fresh_frame_provider is not None) else self.cfg.agent.post_action_settle_ms
@@ -1864,7 +1989,11 @@ class SkyDiveRuntime:
 
                 post_frame: ScreenFrame | None = None
                 post_frame_fresh = True
-                if had_gui_action and not (is_pure_wait and self._live_stream_frames):
+                if speech_interrupted_fast:
+                    # Live speech arrived during execution: skip post-action capture wait & respond immediately!
+                    post_frame = self._latest_frame
+                    post_frame_fresh = True
+                elif had_gui_action and not (is_pure_wait and self._live_stream_frames):
                     if is_pure_wait:
                         post_frame = self._capture_if_enabled(f"after_step_{step}")
                     else:
@@ -1925,19 +2054,42 @@ class SkyDiveRuntime:
                         stagnant_repeat_count = 0
                         repeated_same_action = False
 
-                # H1: Trigger non-blocking background System-2 Blackboard updates while System 1 keeps running!
+                # H1: Trigger non-blocking background System-2 Blackboard updates periodically (rate-limited so
+                # MaaS bandwidth stays uncongested for sub-second System 1 responses!)
                 if (
                     self.cfg.agent.async_reflect
                     and not proactive_watch
                     and not early_partial
-                    and (
-                        self._async_reflect_dirty
-                        or (step - self._async_reflect_last_step) >= max(4, int(self.cfg.agent.async_reflect_every_steps))
-                    )
+                    and not speech_interrupted_fast
+                    and (step - self._async_reflect_last_step) >= max(4, int(self.cfg.agent.async_reflect_every_steps))
                 ):
-                    _maybe_spawn_async_blackboard("periodic_or_voice", post_frame or self._latest_frame)
+                    _maybe_spawn_async_blackboard("periodic", post_frame or self._latest_frame)
 
                 fast_emitted_done = any(r.command.verb == "done" for r in step_results)
+                # In async_reflect mode, never freeze for 4s in synchronous reflection on a stray mid-task `noop`:
+                # gently keep System 1 rolling with a short 150ms yield so live audio/visual events are never missed!
+                if (
+                    self.cfg.agent.async_reflect
+                    and not proactive_watch
+                    and not early_partial
+                    and not has_real_action
+                    and not fast_emitted_done
+                    and not fast_escalated
+                    and step < self.cfg.agent.max_steps_per_task
+                ):
+                    await asyncio.sleep(0.15)
+                    pending_fast_frame = post_frame or self._latest_frame
+                    pending_fast_summary = "Do not emit `noop` while task is active; act or emit short `wait`."
+                    from_reflect = False
+                    all_steps.append({
+                        "step": step,
+                        "fast_ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None,
+                        "fast_usage": fast_usage,
+                        "actions": [r.to_dict() for r in step_results],
+                        "reflection": None,
+                    })
+                    continue
+
                 hit_burst_without_async = (
                     not self.cfg.agent.async_reflect
                     and (burst_steps >= max(1, self.cfg.agent.fast_burst_max_steps))

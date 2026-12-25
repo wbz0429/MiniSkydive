@@ -10,7 +10,7 @@ import httpx
 from PIL import Image
 
 from skydive_agent.agent.reflector import BlackboardState, parse_blackboard_json
-from skydive_agent.agent.runtime import SkyDiveRuntime
+from skydive_agent.agent.runtime import SkyDiveRuntime, _is_urgent_interrupt_partial, _needs_onset_visual_timeline
 from skydive_agent.config import AppConfig, LLMConfig
 from skydive_agent.context.history_store import HistoryStore
 from skydive_agent.llm.client import UnifiedDualModeLLM
@@ -138,3 +138,22 @@ def test_non_destructive_mid_task_voice_injection(tmp_path):
             await rt.aclose()
 
     asyncio.run(run())
+
+
+def test_two_tier_urgent_partial_classifier():
+    assert _is_urgent_interrupt_partial("下一") is False
+    assert _is_urgent_interrupt_partial("不要停继续打印") is False
+    assert _is_urgent_interrupt_partial("小诺别停继续") is False
+    assert _is_urgent_interrupt_partial("don't stop printing") is False
+    assert _is_urgent_interrupt_partial("小诺马上停下") is True
+    assert _is_urgent_interrupt_partial("请马上暂停") is True
+    assert _is_urgent_interrupt_partial("Nova stop now") is True
+
+
+def test_deictic_timeline_gate():
+    assert _needs_onset_visual_timeline("上一张帮我留下来") is True
+    assert _needs_onset_visual_timeline("就这张帮我收藏一下") is True
+    assert _needs_onset_visual_timeline("save the previous slide") is True
+    assert _needs_onset_visual_timeline("小诺别停继续打印") is False
+    assert _needs_onset_visual_timeline("小诺马上停下来") is False
+    assert _needs_onset_visual_timeline("Nova stop now") is False
