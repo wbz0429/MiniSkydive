@@ -336,9 +336,20 @@ class UnifiedDualModeLLM:
                             yielded_any = True
                             yield content
                     break
-            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:
+            except (
+                httpx.ConnectError,
+                httpx.ConnectTimeout,
+                httpx.RemoteProtocolError,
+                httpx.ReadTimeout,
+                httpx.ReadError,
+                httpx.WriteError,
+                httpx.PoolTimeout,
+            ) as exc:
                 if not yielded_any and self._activate_fallback(type(exc).__name__):
                     force_keys = None
+                    continue
+                if not yielded_any and attempt < 2:
+                    await asyncio.sleep(0.35 * (attempt + 1))
                     continue
                 raise
 
@@ -363,11 +374,22 @@ class UnifiedDualModeLLM:
             payload = self.build_low_reflect_payload(wire_msgs, reasoning_effort_override=reasoning_effort_override)
             try:
                 resp = await self._client.post(ep_url, headers=ep_headers, json=payload)
-            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:
+            except (
+                httpx.ConnectError,
+                httpx.ConnectTimeout,
+                httpx.RemoteProtocolError,
+                httpx.ReadTimeout,
+                httpx.ReadError,
+                httpx.WriteError,
+                httpx.PoolTimeout,
+            ) as exc:
                 if not use_separate_ep and self._activate_fallback(type(exc).__name__):
                     force_keys = None
                     ep_url = self._reflect_endpoint()
                     ep_headers = self._reflect_headers()
+                    continue
+                if attempt < 2:
+                    await asyncio.sleep(0.4 * (attempt + 1))
                     continue
                 raise
             if resp.status_code == 409 and attempt == 0 and not use_separate_ep:

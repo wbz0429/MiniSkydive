@@ -89,6 +89,7 @@ non_blocking_live_audio = true
 async_reflect = true
 async_reflect_every_steps = 12
 visual_servo_on_hold = true
+visual_servo_on_hover = true
 wait_coalesce_ms = 0
 speculative_vision_pipeline = true
 speculative_pipeline_delay_ms = 380

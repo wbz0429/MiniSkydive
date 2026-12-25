@@ -192,8 +192,9 @@ class AgentConfig:
     # RUA True Async Non-Blocking Dual-Brain + Symbolic World-State Blackboard
     async_reflect: bool = False
     async_reflect_every_steps: int = 8
-    # System-0 Cerebellar Visual Servoing (8 Hz raw-pixel tracking during active mouse_down on moving targets)
+    # System-0 Cerebellar Visual Servoing (8 Hz raw-pixel tracking during active mouse_down or armed hover)
     visual_servo_on_hold: bool = False
+    visual_servo_on_hover: bool = False
     # Post-visual-wakeup coalesce window inside standalone `wait` (180ms default collects bursts; 0ms = instant reflex)
     wait_coalesce_ms: int = 180
     # Double-buffered / multi-stage speculative vision pipelining during pure visual-observation `wait` streams

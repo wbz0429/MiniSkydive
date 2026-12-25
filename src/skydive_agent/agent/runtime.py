@@ -40,7 +40,7 @@ from ..llm.client import DualModeLLM, UnifiedDualModeLLM
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
 from .prompts import build_system_prompt
 from .reflector import BlackboardState, PostActionReflector
-from .visual_servo import VisualServoTracker
+from .visual_servo import HoverServoUpdate, MultiObjectHoverTracker, VisualServoTracker
 
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
 _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
@@ -199,10 +199,13 @@ class SkyDiveRuntime:
         self._async_reflect_dirty: bool = False
         self._final_speech_seq: int = 0
         self._last_speech_wall_m: float = 0.0
-        # System-0 Cerebellar 8 Hz Visual Servoing Tracker (active only during mouse_down on moving targets)
+        # System-0 Cerebellar 8 Hz Visual Servoing Trackers (hold-drag + armed multi-object hover)
         self._servo = VisualServoTracker()
         self._mouse_button_held: bool = False
         self._servo_busy: bool = False
+        self._hover_servo = MultiObjectHoverTracker()
+        self._hover_servo_busy: bool = False
+        self._hover_servo_completed_note: str = ""
         # Live fast-turn RTT telemetry (EMA in ms) for self-calibrated real-time anticipation
         self._ema_fast_ttft_ms: float = 0.0
 
@@ -667,6 +670,8 @@ class SkyDiveRuntime:
         self._current_goal = None
         self._mouse_button_held = False
         self._servo.disengage()
+        self._hover_servo.disarm()
+        self._hover_servo_completed_note = ""
         self._plan_epoch += 1
         if self._async_reflect_task is not None and not self._async_reflect_task.done():
             self._async_reflect_task.cancel()
@@ -982,6 +987,28 @@ class SkyDiveRuntime:
             return True, upd.lead_x, upd.lead_y
         return True, float(x), float(y)
 
+    @staticmethod
+    def _format_hover_complete_note(upd: HoverServoUpdate) -> str:
+        fx, fy = int(round(upd.x)), int(round(upd.y))
+        return (
+            f"[SYSTEM-0 HOVER SERVO COMPLETE: Tracked your target continuously at 8 Hz through motion; "
+            f"all {upd.total_objects} objects have now stopped. Your tracked target rests at ({fx}, {fy}) "
+            f"(position #{upd.slot_index} of {upd.total_objects} from left to right). "
+            f"Click ({fx}, {fy}) immediately if selection is ready!]\n"
+        )
+
+    def _try_arm_hover_servo(
+        self,
+        x: float,
+        y: float,
+        exec_frame: ScreenFrame | None,
+        ring_snapshot: list[ScreenFrame],
+    ) -> HoverServoUpdate | None:
+        if not self.cfg.agent.visual_servo_on_hover or exec_frame is None:
+            return None
+        ring_pairs = [(f.jpeg_bytes, f.ts) for f in ring_snapshot]
+        return self._hover_servo.arm(float(x), float(y), exec_frame.ts, ring_pairs)
+
     async def on_live_frame(self, frame: ScreenFrame, change_ratio: float) -> None:
         """Unified live frame intake: updates rolling onset ring buffer + System-0 8Hz servo + active stream / watch."""
         self.record_ring_frame(frame)
@@ -1007,13 +1034,50 @@ class SkyDiveRuntime:
                 pass
             finally:
                 self._servo_busy = False
+        hover_just_completed = False
+        if (
+            self.cfg.agent.visual_servo_on_hover
+            and not self._mouse_button_held
+            and (self._hover_servo.is_armed or self._hover_servo.is_tracking)
+            and not self._hover_servo_busy
+            and self._state == "running"
+            and self._frame_ring
+        ):
+            self._hover_servo_busy = True
+            try:
+                compact = self._frame_ring[-1]
+                h_upd = await asyncio.to_thread(self._hover_servo.on_frame, compact.jpeg_bytes, compact.ts)
+                if h_upd is not None and not self._mouse_button_held:
+                    if h_upd.state == "tracking":
+                        lx, ly = int(round(h_upd.lead_x)), int(round(h_upd.lead_y))
+                        await self.executor.execute(
+                            ActionCommand(verb="move", args={"x": lx, "y": ly}, raw=f"move {lx} {ly}"),
+                            compact,
+                        )
+                    elif h_upd.state == "completed":
+                        fx, fy = int(round(h_upd.x)), int(round(h_upd.y))
+                        await self.executor.execute(
+                            ActionCommand(verb="move", args={"x": fx, "y": fy}, raw=f"move {fx} {fy}"),
+                            compact,
+                        )
+                        self._hover_servo_completed_note = self._format_hover_complete_note(h_upd)
+                        self._hover_servo.disarm()
+                        hover_just_completed = True
+            except Exception:
+                pass
+            finally:
+                self._hover_servo_busy = False
         now_m = time.monotonic()
         ag = self.cfg.agent
         if self._state == "running":
-            if change_ratio >= ag.active_stream_min_change_ratio and (now_m - self._last_active_frame_push_m) >= ag.active_stream_min_interval_s:
+            if hover_just_completed:
                 self._last_active_frame_push_m = now_m
-                # Suppress visual wakeups while System-0 is actively servoing so System-1 stays peacefully in `wait` until voice arrives
-                eff_ratio = 0.0 if (self._servo.active and self._mouse_button_held) else change_ratio
+                self.push_live_stream_update(frame=frame, change_ratio=1.0)
+            elif change_ratio >= ag.active_stream_min_change_ratio and (now_m - self._last_active_frame_push_m) >= ag.active_stream_min_interval_s:
+                self._last_active_frame_push_m = now_m
+                # Suppress visual wakeups while System-0 is actively servoing so System-1 stays peacefully in `wait` until voice/completion arrives
+                suppress_wake = (self._servo.active and self._mouse_button_held) or self._hover_servo.is_tracking
+                eff_ratio = 0.0 if suppress_wake else change_ratio
                 self.push_live_stream_update(frame=frame, change_ratio=eff_ratio)
         elif self.is_idle and (not self.vad.in_speech or ag.non_blocking_live_audio):
             if (
@@ -1069,6 +1133,7 @@ class SkyDiveRuntime:
         if kind == "speech_final":
             self._final_speech_seq += 1
             self._last_speech_wall_m = time.monotonic()
+            self._hover_servo.disarm()
             eff_onset = onset_ts or self._active_speech_onset_ts or (time.time() - 0.8)
             # Only extract multi-frame visual onset timeline when speech actually references visual time/deictics
             timeline = self.extract_onset_timeline(eff_onset) if _needs_onset_visual_timeline(cleaned) else []
@@ -1243,7 +1308,7 @@ class SkyDiveRuntime:
                 self._live_stream_frames.append(frame)
                 if len(self._live_stream_frames) > 24:
                     self._live_stream_frames = self._live_stream_frames[-24:]
-            if change_ratio >= 0.030:
+            if change_ratio >= 0.015:
                 self._live_stream_notes.append(f"Live screen changed ({change_ratio * 100:.1f}%, seq={frame.seq})")
                 wake_needed = True
         if len(self._live_stream_notes) > 8:
@@ -1585,6 +1650,8 @@ class SkyDiveRuntime:
                         and not self._pending_voice_timelines
                         and not self._cancel_event.is_set()
                         and not self._servo.active
+                        and not self._hover_servo.is_tracking
+                        and not self._hover_servo_completed_note
                         and not self._mouse_button_held
                     ):
                         promoted_probe = spec_queue.popleft()
@@ -1835,7 +1902,26 @@ class SkyDiveRuntime:
                     if attach_frame is not None and not attach_extra_frames:
                         attach_frame = self._prepare_model_frame(attach_frame)
 
-                # System-0 Visual Servoing live status injection (voice-aware so target switches/releases never stall!)
+                # System-0 Visual Servoing live status injection (hold-drag + multi-object hover)
+                if self._hover_servo_completed_note and not early_partial and not proactive_watch:
+                    fast_user_text = self._hover_servo_completed_note + fast_user_text
+                    self._hover_servo_completed_note = ""
+                elif self._hover_servo.is_tracking and not self._mouse_button_held and not early_partial and not proactive_watch:
+                    hx_i, hy_i = int(round(self._hover_servo.target_x)), int(round(self._hover_servo.target_y))
+                    hover_note = (
+                        f"[SYSTEM-0 HOVER SERVO TRACKING: Actively following your locked target at 8 Hz "
+                        f"(currently at ({hx_i}, {hy_i}), tracking {self._hover_servo.total_objects} objects). "
+                        f"Emit `wait 1500` to keep tracking uninterrupted; you will be woken immediately when motion stops.]\n"
+                    )
+                    fast_user_text = hover_note + fast_user_text
+                elif self._hover_servo.is_armed and not self._mouse_button_held and not early_partial and not proactive_watch:
+                    ax_i, ay_i = int(round(self._hover_servo.arm_x)), int(round(self._hover_servo.arm_y))
+                    hover_note = (
+                        f"[SYSTEM-0 HOVER SERVO ARMED at ({ax_i}, {ay_i}): Watching target at 8 Hz — "
+                        f"emit `wait 1500` and do NOT click prematurely; System-0 will lock on as soon as movement starts "
+                        f"and wake you with the final resting coordinates when it stops.]\n"
+                    )
+                    fast_user_text = hover_note + fast_user_text
                 if self._servo.active and self._mouse_button_held and not early_partial and not proactive_watch:
                     sx_i, sy_i = int(round(self._servo.x)), int(round(self._servo.y))
                     vx_i, vy_i = int(round(self._servo.vx)), int(round(self._servo.vy))
@@ -2017,6 +2103,13 @@ class SkyDiveRuntime:
                                 except TimeoutError:
                                     pass
                             has_followup = not cmd_queue.empty()
+                            # If System-0 Hover Servo already finished tracking while the LLM was generating `wait`,
+                            # return in 0ms so System-1 clicks the final target immediately instead of sleeping!
+                            if self._hover_servo_completed_note:
+                                res = ActionResult(command=cmd, ok=True, elapsed_ms=0.0)
+                                step_results.append(res)
+                                await self._emit("action.result", step=step, **res.to_dict())
+                                continue
                             # In zero-coalesce real-time reflex mode, skip redundant short trailing `wait <= 300ms`
                             # right after a keypress (post-action capture already yields the fresh frame immediately!)
                             if (
@@ -2038,19 +2131,26 @@ class SkyDiveRuntime:
                                     except TimeoutError:
                                         pass
                                 else:
-                                    # Zero-dead-sleep visual reflex: if wait_coalesce_ms==0 and a visually distinct
-                                    # frame ALREADY arrived in `_frame_ring` while the LLM was running, return in 0ms!
+                                    # Zero-dead-sleep visual reflex: if a visually distinct frame ALREADY arrived in
+                                    # `_frame_ring` while the LLM was thinking (and System-0 isn't actively holding/tracking),
+                                    # return in 0ms instead of clearing `_live_stream_event` and sleeping past a brief cue!
                                     already_fresh = False
+                                    servo_suppressing = (
+                                        (self._servo.active and self._mouse_button_held)
+                                        or self._hover_servo.is_tracking
+                                        or self._hover_servo.is_armed
+                                    )
                                     if (
                                         self.cfg.agent.wait_coalesce_ms == 0
-                                        and wait_ms <= 300
+                                        and not servo_suppressing
                                         and latest_attached is not None
                                         and self._frame_ring
                                     ):
                                         newest_fr = self._frame_ring[-1]
+                                        min_diff = 0.03 if wait_ms <= 300 else 0.015
                                         if (
-                                            newest_fr.ts > latest_attached.ts + 0.35
-                                            and self._visual_diff_ratio(latest_attached.jpeg_bytes, newest_fr.jpeg_bytes) >= 0.03
+                                            newest_fr.ts > latest_attached.ts + 0.25
+                                            and self._visual_diff_ratio(latest_attached.jpeg_bytes, newest_fr.jpeg_bytes) >= min_diff
                                         ):
                                             already_fresh = True
                                     if not already_fresh:
@@ -2086,6 +2186,8 @@ class SkyDiveRuntime:
                             v_low = cmd.verb.lower()
                             if v_low == "mouse_down" and "x" in cmd.args and "y" in cmd.args:
                                 self._servo.disengage()
+                                self._hover_servo.disarm()
+                                self._hover_servo_completed_note = ""
                                 self._mouse_button_held = True
                                 ring_snap = list(self._frame_ring)
                                 locked, lx, ly = await asyncio.to_thread(
@@ -2129,11 +2231,45 @@ class SkyDiveRuntime:
                                         else cmd
                                     )
                                     res = await self.executor.execute(exec_cmd, exec_frame)
+                            elif v_low == "move" and "x" in cmd.args and "y" in cmd.args and not self._mouse_button_held and self.cfg.agent.visual_servo_on_hover:
+                                tx, ty = float(cmd.args["x"]), float(cmd.args["y"])
+                                if self._hover_servo.is_tracking:
+                                    # Protect active 8 Hz hover lock from redundant VLM moves mid-shuffle
+                                    res = ActionResult(command=cmd, ok=True, elapsed_ms=0.0)
+                                elif self._hover_servo.is_armed and math.hypot(tx - self._hover_servo.arm_x, ty - self._hover_servo.arm_y) < 40.0:
+                                    res = await self.executor.execute(cmd, exec_frame)
+                                else:
+                                    self._hover_servo_completed_note = ""
+                                    ring_snap = list(self._frame_ring)
+                                    h_upd = await asyncio.to_thread(
+                                        self._try_arm_hover_servo,
+                                        tx,
+                                        ty,
+                                        exec_frame,
+                                        ring_snap,
+                                    )
+                                    if h_upd is not None and h_upd.state == "tracking":
+                                        lx, ly = int(round(h_upd.lead_x)), int(round(h_upd.lead_y))
+                                        exec_cmd = ActionCommand(verb="move", args={"x": lx, "y": ly}, raw=f"move {lx} {ly}")
+                                        res = await self.executor.execute(exec_cmd, exec_frame)
+                                    elif h_upd is not None and h_upd.state == "completed":
+                                        fx, fy = int(round(h_upd.x)), int(round(h_upd.y))
+                                        exec_cmd = ActionCommand(verb="move", args={"x": fx, "y": fy}, raw=f"move {fx} {fy}")
+                                        self._hover_servo_completed_note = self._format_hover_complete_note(h_upd)
+                                        self._hover_servo.disarm()
+                                        res = await self.executor.execute(exec_cmd, exec_frame)
+                                    else:
+                                        res = await self.executor.execute(cmd, exec_frame)
                             elif v_low in ("mouse_up", "click", "double_click", "right_click", "drag", "stroke", "done"):
                                 self._mouse_button_held = False
                                 self._servo.disengage()
+                                self._hover_servo.disarm()
+                                self._hover_servo_completed_note = ""
                                 res = await self.executor.execute(cmd, exec_frame)
                             else:
+                                if v_low in ("type", "press", "hotkey", "open_app", "open_url"):
+                                    self._hover_servo.disarm()
+                                    self._hover_servo_completed_note = ""
                                 res = await self.executor.execute(cmd, exec_frame)
                         step_results.append(res)
                         await self._emit("action.result", step=step, **res.to_dict())
@@ -2205,6 +2341,8 @@ class SkyDiveRuntime:
                     and not proactive_watch
                     and self._fresh_frame_provider is not None
                     and not self._servo.active
+                    and not self._hover_servo.is_tracking
+                    and not self._hover_servo.is_armed
                     and not self._mouse_button_held
                     and not self._live_speech_event.is_set()
                     and not had_urgent_in_prompt
@@ -2229,6 +2367,8 @@ class SkyDiveRuntime:
                                 or self._live_speech_event.is_set()
                                 or self._pending_voice_timelines
                                 or self._servo.active
+                                or self._hover_servo.is_tracking
+                                or self._hover_servo.is_armed
                                 or self._mouse_button_held
                                 or any(r.command.verb != "wait" for r in step_results)
                                 or not self._frame_ring

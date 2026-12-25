@@ -4,13 +4,14 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import math
 import time
 
 from pathlib import Path
 from typing import Any, AsyncIterator
 
 import httpx
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from skydive_agent.agent.reflector import BlackboardState, parse_blackboard_json
 from skydive_agent.agent.runtime import SkyDiveRuntime, _is_urgent_interrupt_partial, _needs_onset_visual_timeline
@@ -373,3 +374,142 @@ def test_desktop_lock_screen_silence_and_filler_filter(monkeypatch):
         assert sess_mod.is_macos_screen_locked(ttl_s=0.0) is True
         monkeypatch.setattr(Quartz, "CGSessionCopyCurrentDictionary", lambda: {"CGSSessionScreenIsLocked": False})
         assert sess_mod.is_macos_screen_locked(ttl_s=0.0) is False
+
+
+def _render_identical_sprites(
+    positions: list[tuple[float, float]],
+    *,
+    w: int = 800,
+    h: int = 475,
+    extra_sidebar_y: int | None = None,
+) -> bytes:
+    """Render K visually identical shaded sprites on a dark background for black-box tracker tests."""
+    im = Image.new("RGB", (w, h), (18, 58, 54))
+    draw = ImageDraw.Draw(im)
+    for cx, cy in positions:
+        ix, iy = int(round(cx)), int(round(cy))
+        draw.polygon(
+            [(ix - 22, iy + 24), (ix + 22, iy + 24), (ix + 14, iy - 22), (ix - 14, iy - 22)],
+            fill=(195, 38, 32),
+        )
+        draw.rectangle([ix - 20, iy + 14, ix + 20, iy + 20], fill=(228, 185, 58))
+        draw.ellipse([ix - 6, iy - 28, ix + 6, iy - 16], fill=(232, 192, 68))
+    if extra_sidebar_y is not None:
+        # Unrelated moving UI badge on the left edge (different shape & color)
+        draw.rectangle([10, extra_sidebar_y, 55, extra_sidebar_y + 35], fill=(70, 140, 235))
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=85)
+    return buf.getvalue()
+
+
+def test_multi_object_hover_tracker_fast_7_object_crossing():
+    """System-0 MultiObjectHoverTracker preserves identity across fast 7-object 300ms crossing swaps at 7.5 Hz."""
+    from skydive_agent.agent.visual_servo import MultiObjectHoverTracker
+
+    slots = [100.0 + i * 100.0 for i in range(7)]  # 7 identical sprites: 100..700
+    y_base = 266.0
+    # Track sprite initially at slot 0 (x=100) through 4 fast 300ms swaps including 0<->6 cross-table!
+    swaps = [(0, 2), (2, 6), (1, 5), (6, 3)]
+    # Expected final slot of original sprite 0: 0 -> 2 -> 6 -> 6 -> 3 (1-based slot #4!)
+    cur_pos = [(x, y_base) for x in slots]
+    # Map slot_idx -> original sprite_id
+    slot_owner = list(range(7))
+
+    frames: list[tuple[bytes, float]] = []
+    t = 1.0
+    dt = 0.133  # 7.5 Hz
+    # 3 quiet frames
+    for _ in range(3):
+        frames.append((_render_identical_sprites(cur_pos), t))
+        t += dt
+    # Execute each 300ms swap along opposing upper/lower arcs
+    for a, b in swaps:
+        xa, xb = slots[a], slots[b]
+        # 3 samples during 300ms swap: u = 0.25, 0.58, 0.92 (plus settle at 1.0)
+        for u in (0.25, 0.58, 0.92, 1.0):
+            s = u * u * (3.0 - 2.0 * u)  # smoothstep ease-in-out
+            arc = 22.0 * math.sin(math.pi * u)
+            pos = [(slots[k], y_base) for k in range(7)]
+            pos[a] = (xa + (xb - xa) * s, y_base - arc)
+            pos[b] = (xb + (xa - xb) * s, y_base + arc * 0.7)
+            frames.append((_render_identical_sprites(pos), t))
+            t += dt
+        slot_owner[a], slot_owner[b] = slot_owner[b], slot_owner[a]
+    # 5 quiet settle frames
+    for _ in range(5):
+        frames.append((_render_identical_sprites([(x, y_base) for x in slots]), t))
+        t += dt
+
+    tracker = MultiObjectHoverTracker()
+    tracker.arm(slots[0], y_base, frames[0][1], frames[:2])
+    completed_upd = None
+    for jpg, ts in frames[2:]:
+        upd = tracker.on_frame(jpg, ts)
+        if upd is not None and upd.state == "completed":
+            completed_upd = upd
+            break
+
+    assert completed_upd is not None
+    assert completed_upd.total_objects == 7
+    assert completed_upd.slot_index == 4  # 0 -> 2 -> 6 -> 3 (1-based #4)
+    assert abs(completed_upd.x - slots[3]) < 15.0
+
+
+def test_multi_object_hover_tracker_desktop_safety_ignores_static_ui_and_unrelated_spinner():
+    """Armed hover tracker stays completely dormant on static desktop UI and unrelated sidebar animations."""
+    from skydive_agent.agent.visual_servo import MultiObjectHoverTracker
+
+    # Hover a stationary sprite at (400, 266) while an unrelated blue sidebar widget animates at x=30
+    frames: list[tuple[bytes, float]] = []
+    t = 10.0
+    for k in range(12):
+        jpg = _render_identical_sprites([(400.0, 266.0)], extra_sidebar_y=120 + (k % 5) * 35)
+        frames.append((jpg, t))
+        t += 0.133
+
+    tracker = MultiObjectHoverTracker()
+    tracker.arm(400.0, 266.0, frames[0][1], frames[:1])
+    for jpg, ts in frames[1:]:
+        upd = tracker.on_frame(jpg, ts)
+        assert upd is None
+        assert not tracker.is_tracking
+
+
+def test_client_retries_transient_read_error(monkeypatch):
+    """UnifiedDualModeLLM retries transient httpx.ReadError before failing."""
+    from skydive_agent.config import LLMConfig
+    from skydive_agent.llm.client import UnifiedDualModeLLM
+
+    class _FakeResp:
+        status_code = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def aiter_lines(self):
+            yield 'data: {"choices":[{"delta":{"content":"wait 150"}}]}'
+            yield "data: [DONE]"
+
+    calls = {"n": 0}
+
+    class _FakeHttp:
+        def stream(self, *args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise httpx.ReadError("connection reset by peer")
+            return _FakeResp()
+
+        async def aclose(self):
+            pass
+
+    async def _run():
+        llm = UnifiedDualModeLLM(LLMConfig(base_url="http://127.0.0.1:9999/v1", model="m"), http_client=_FakeHttp())
+        llm._dedup_checked = True
+        chunks = [c async for c in llm.stream_fast_action([{"role": "user", "content": "hi"}])]
+        assert "".join(chunks) == "wait 150"
+        assert calls["n"] == 2
+
+    asyncio.run(_run())
