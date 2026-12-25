@@ -157,3 +157,42 @@ def test_deictic_timeline_gate():
     assert _needs_onset_visual_timeline("小诺别停继续打印") is False
     assert _needs_onset_visual_timeline("小诺马上停下来") is False
     assert _needs_onset_visual_timeline("Nova stop now") is False
+
+
+def test_visual_servo_tracks_moving_card_and_ignores_static():
+    from PIL import ImageDraw
+    from skydive_agent.agent.visual_servo import VisualServoTracker
+
+    def make_scene(cx: int, cy: int, *, occlude: bool = False) -> bytes:
+        im = Image.new("RGB", (800, 475), (20, 32, 48))
+        d = ImageDraw.Draw(im)
+        # Colored card with white interior strip
+        d.rounded_rectangle((cx - 85, cy - 38, cx + 85, cy + 38), radius=10, fill=(210, 175, 250))
+        d.rectangle((cx - 60, cy - 10, cx + 60, cy + 20), fill=(255, 255, 255))
+        if occlude:
+            # Mosaic overlay covering central strip while leaving top/bottom card border visible
+            d.rectangle((cx - 70, cy - 16, cx + 70, cy + 22), fill=(65, 72, 84))
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=65)
+        return buf.getvalue()
+
+    tracker = VisualServoTracker(scale=4)
+    t0 = 100.0
+    f0 = make_scene(300, 220)
+    # Static scene must NOT lock when require_local_motion=True
+    assert tracker.lock(f0, 300, 220, t0 + 0.25, prev_jpeg=f0, prev_ts=t0, require_local_motion=True) is False
+    assert tracker.active is False
+
+    # Moving scene locks cleanly and tracks through central mosaic occlusion!
+    f1 = make_scene(328, 220)
+    assert tracker.lock(f1, 328, 220, t0 + 0.25, prev_jpeg=f0, prev_ts=t0, require_local_motion=True) is True
+    assert tracker.active is True
+    assert tracker.vx > 50.0
+
+    f2 = make_scene(360, 224, occlude=True)
+    upd = tracker.update(f2, t0 + 0.45)
+    assert upd is not None
+    assert abs(upd.x - 360) <= 12
+    assert abs(upd.y - 224) <= 12
+    tracker.disengage()
+    assert tracker.active is False

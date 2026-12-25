@@ -192,6 +192,8 @@ class AgentConfig:
     # RUA True Async Non-Blocking Dual-Brain + Symbolic World-State Blackboard
     async_reflect: bool = False
     async_reflect_every_steps: int = 8
+    # System-0 Cerebellar Visual Servoing (8 Hz raw-pixel tracking during active mouse_down on moving targets)
+    visual_servo_on_hold: bool = False
     # Streaming partial-speech speculative early execution
     early_action_on_partial: bool = True
     early_action_min_chars: int = 3

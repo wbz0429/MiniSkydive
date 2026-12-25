@@ -39,6 +39,7 @@ from ..llm.client import DualModeLLM, UnifiedDualModeLLM
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
 from .prompts import build_system_prompt
 from .reflector import BlackboardState, PostActionReflector
+from .visual_servo import VisualServoTracker
 
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
 _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
@@ -53,8 +54,8 @@ _FAST_OUTPUT = (
 )
 
 _URGENT_PARTIAL_KEYWORDS = (
-    "停", "暂停", "取消", "算了", "松手", "放开", "别动", "改", "换",
-    "stop", "halt", "cancel", "release", "switch", "change", "hold on", "wait",
+    "停", "暂停", "取消", "算了", "松手", "放开", "放行", "别动",
+    "stop", "halt", "cancel", "release", "hold on", "show all", "show everything",
 )
 _NEGATED_STOP_PHRASES = (
     "别停", "不要停", "不用停", "没叫", "不是叫你", "不停", "继续",
@@ -184,6 +185,10 @@ class SkyDiveRuntime:
         self._async_reflect_last_step: int = 0
         self._async_reflect_dirty: bool = False
         self._final_speech_seq: int = 0
+        # System-0 Cerebellar 8 Hz Visual Servoing Tracker (active only during mouse_down on moving targets)
+        self._servo = VisualServoTracker()
+        self._mouse_button_held: bool = False
+        self._servo_busy: bool = False
 
     @property
     def session_id(self) -> str:
@@ -644,6 +649,8 @@ class SkyDiveRuntime:
             await asyncio.gather(task, return_exceptions=True)
         self._active_task = None
         self._current_goal = None
+        self._mouse_button_held = False
+        self._servo.disengage()
         self._plan_epoch += 1
         if self._async_reflect_task is not None and not self._async_reflect_task.done():
             self._async_reflect_task.cancel()
@@ -923,15 +930,75 @@ class SkyDiveRuntime:
             timeline.append((rel, f"{rel:+.2f}s ({steps_fwd} visual transition(s) AFTER voice onset)", c))
         return timeline
 
+    def _try_lock_visual_servo(
+        self,
+        x: float,
+        y: float,
+        exec_frame: ScreenFrame | None,
+        ring_snapshot: list[ScreenFrame],
+    ) -> tuple[bool, float, float]:
+        """Lock System-0 onto `(x, y)` using `exec_frame` (the exact frame System 1 saw at `t_seen`),
+        then TEMPORALLY FAST-FORWARD through `ring_snapshot` from `t_seen` -> `t_now` to eliminate
+        ~1.2s VLM perception-to-action lag! Returns `(locked, live_x, live_y)` in `exec_frame` coords."""
+        if not self.cfg.agent.visual_servo_on_hold or exec_frame is None:
+            return False, float(x), float(y)
+        seen_ts = exec_frame.ts
+        prev_frame: ScreenFrame | None = None
+        for cand in reversed(ring_snapshot):
+            dt = seen_ts - cand.ts
+            if 0.14 <= dt <= 0.55:
+                prev_frame = cand
+                break
+        locked = self._servo.lock(
+            exec_frame.jpeg_bytes,
+            float(x),
+            float(y),
+            seen_ts,
+            prev_jpeg=prev_frame.jpeg_bytes if prev_frame is not None else None,
+            prev_ts=prev_frame.ts if prev_frame is not None else None,
+            require_local_motion=True,
+        )
+        if not locked:
+            return False, float(x), float(y)
+        newer = [(f.jpeg_bytes, f.ts) for f in ring_snapshot if f.ts > seen_ts + 0.03]
+        upd = self._servo.fast_forward(newer)
+        if upd is not None:
+            return True, upd.lead_x, upd.lead_y
+        return True, float(x), float(y)
+
     async def on_live_frame(self, frame: ScreenFrame, change_ratio: float) -> None:
-        """Unified live frame intake: updates rolling onset ring buffer + active stream / idle screen watch."""
+        """Unified live frame intake: updates rolling onset ring buffer + System-0 8Hz servo + active stream / watch."""
         self.record_ring_frame(frame)
+        # System-0 Cerebellar Visual Servoing tick (~8 Hz, ~12ms pure NumPy, raw pixels only)
+        if (
+            self._servo.active
+            and self._mouse_button_held
+            and not self._servo_busy
+            and self._state == "running"
+            and self._frame_ring
+        ):
+            self._servo_busy = True
+            try:
+                compact = self._frame_ring[-1]
+                upd = await asyncio.to_thread(self._servo.update, compact.jpeg_bytes, compact.ts)
+                if upd is not None and self._servo.active and self._mouse_button_held:
+                    lx, ly = int(round(upd.lead_x)), int(round(upd.lead_y))
+                    await self.executor.execute(
+                        ActionCommand(verb="move", args={"x": lx, "y": ly}, raw=f"move {lx} {ly}"),
+                        compact,
+                    )
+            except Exception:
+                pass
+            finally:
+                self._servo_busy = False
         now_m = time.monotonic()
         ag = self.cfg.agent
         if self._state == "running":
             if change_ratio >= ag.active_stream_min_change_ratio and (now_m - self._last_active_frame_push_m) >= ag.active_stream_min_interval_s:
                 self._last_active_frame_push_m = now_m
-                self.push_live_stream_update(frame=frame, change_ratio=change_ratio)
+                # Suppress visual wakeups while System-0 is actively servoing so System-1 stays peacefully in `wait` until voice arrives
+                eff_ratio = 0.0 if (self._servo.active and self._mouse_button_held) else change_ratio
+                self.push_live_stream_update(frame=frame, change_ratio=eff_ratio)
         elif self.is_idle and (not self.vad.in_speech or ag.non_blocking_live_audio):
             if (
                 change_ratio >= ag.watch_min_change_ratio
@@ -1636,6 +1703,28 @@ class SkyDiveRuntime:
                     if attach_frame is not None and not attach_extra_frames:
                         attach_frame = self._prepare_model_frame(attach_frame)
 
+                # System-0 Visual Servoing live status injection (voice-aware so target switches/releases never stall!)
+                if self._servo.active and self._mouse_button_held and not early_partial and not proactive_watch:
+                    sx_i, sy_i = int(round(self._servo.x)), int(round(self._servo.y))
+                    vx_i, vy_i = int(round(self._servo.vx)), int(round(self._servo.vy))
+                    has_new_voice = any("LIVE SPEECH" in n or "partial speech" in n.lower() for n in step_consumed_notes)
+                    if has_new_voice:
+                        servo_note = (
+                            f"[SYSTEM-0 VISUAL SERVO ACTIVE at ({sx_i}, {sy_i}) — NEW VOICE INSTRUCTION ARRIVED! "
+                            f"Read the latest speech below IMMEDIATELY: if it names a DIFFERENT target, emit `move X2 Y2` "
+                            f"onto the new target's center NOW; if it says to release/show everything, emit `mouse_up {sx_i} {sy_i}` NOW; "
+                            f"ONLY emit `wait 1500` if it confirms keeping the exact same target!]\n"
+                        )
+                    else:
+                        servo_note = (
+                            f"[SYSTEM-0 VISUAL SERVO ACTIVE: mouse button is HELD DOWN and smoothly tracking the locked "
+                            f"moving target at ({sx_i}, {sy_i}) (v=({vx_i}, {vy_i}) px/s, match={self._servo.last_score:.2f}). "
+                            f"If the tracked target is STILL the requested target, emit `wait 1500` to keep tracking; "
+                            f"if it drifted onto the wrong item or needs switching, emit `move X2 Y2` onto the right target; "
+                            f"if you should release, emit `mouse_up {sx_i} {sy_i}`.]\n"
+                        )
+                    fast_user_text = servo_note + fast_user_text
+
                 # H1: Inject validated Asynchronous System-2 Symbolic Blackboard with Frame-ID / Epoch CAS
                 if (
                     self._blackboard is not None
@@ -1805,7 +1894,58 @@ class SkyDiveRuntime:
                             )
                         else:
                             exec_frame = latest_attached or self._latest_frame
-                            res = await self.executor.execute(cmd, exec_frame)
+                            v_low = cmd.verb.lower()
+                            if v_low == "mouse_down" and "x" in cmd.args and "y" in cmd.args:
+                                self._servo.disengage()
+                                self._mouse_button_held = True
+                                ring_snap = list(self._frame_ring)
+                                locked, lx, ly = await asyncio.to_thread(
+                                    self._try_lock_visual_servo,
+                                    float(cmd.args["x"]),
+                                    float(cmd.args["y"]),
+                                    exec_frame,
+                                    ring_snap,
+                                )
+                                exec_cmd = (
+                                    ActionCommand(
+                                        verb="mouse_down",
+                                        args={"x": int(round(lx)), "y": int(round(ly))},
+                                        raw=f"mouse_down {int(round(lx))} {int(round(ly))}",
+                                    )
+                                    if locked
+                                    else cmd
+                                )
+                                res = await self.executor.execute(exec_cmd, exec_frame)
+                            elif v_low == "move" and "x" in cmd.args and "y" in cmd.args and self._mouse_button_held and self.cfg.agent.visual_servo_on_hold:
+                                tx, ty = float(cmd.args["x"]), float(cmd.args["y"])
+                                if self._servo.active and math.hypot(tx - self._servo.x, ty - self._servo.y) < 55.0:
+                                    res = ActionResult(command=cmd, ok=True, elapsed_ms=0.0)
+                                else:
+                                    self._servo.disengage()
+                                    ring_snap = list(self._frame_ring)
+                                    locked, lx, ly = await asyncio.to_thread(
+                                        self._try_lock_visual_servo,
+                                        tx,
+                                        ty,
+                                        exec_frame,
+                                        ring_snap,
+                                    )
+                                    exec_cmd = (
+                                        ActionCommand(
+                                            verb="move",
+                                            args={"x": int(round(lx)), "y": int(round(ly))},
+                                            raw=f"move {int(round(lx))} {int(round(ly))}",
+                                        )
+                                        if locked
+                                        else cmd
+                                    )
+                                    res = await self.executor.execute(exec_cmd, exec_frame)
+                            elif v_low in ("mouse_up", "click", "double_click", "right_click", "drag", "stroke", "done"):
+                                self._mouse_button_held = False
+                                self._servo.disengage()
+                                res = await self.executor.execute(cmd, exec_frame)
+                            else:
+                                res = await self.executor.execute(cmd, exec_frame)
                         step_results.append(res)
                         await self._emit("action.result", step=step, **res.to_dict())
                         if cmd.verb == "say" and str(cmd.args.get("text", "")).strip():

@@ -82,12 +82,13 @@ jpeg_quality = 60
 model_frame_max_edge = 800
 motion_frame_max_edge = 560
 motion_max_frames = 3
-max_context_images = 22
-prune_keep_images = 10
+max_context_images = 16
+prune_keep_images = 6
 frame_ring_max_seconds = 12.0
 non_blocking_live_audio = true
 async_reflect = true
 async_reflect_every_steps = 8
+visual_servo_on_hold = true
 # Streaming partial-speech speculative early action (start safe prep before user finishes speaking)
 early_action_on_partial = true
 early_action_min_chars = 3
