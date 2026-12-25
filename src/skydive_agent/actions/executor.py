@@ -533,8 +533,9 @@ class MacOSExecutor:
     def _type_text_sync(self, text: str) -> None:
         import Quartz
 
-        # For non-ASCII (Chinese/emoji) or multi-line text, clipboard paste + restore is universally reliable
-        if (not text.isascii()) or ("\n" in text) or len(text) > 48:
+        # For non-ASCII (Chinese/emoji), multi-line, or longer text, clipboard paste + restore is universally
+        # reliable across Electron/Chromium (Feishu, Lark, Chrome, Slack, VS Code) and native macOS apps.
+        if (not text.isascii()) or ("\n" in text) or len(text) > 12:
             old_clip: bytes | None = None
             try:
                 old_clip = subprocess.check_output(["pbpaste"], timeout=1.5)
@@ -542,9 +543,10 @@ class MacOSExecutor:
                 old_clip = None
             try:
                 subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=True, timeout=2.0)
-                time.sleep(0.035)
+                time.sleep(0.05)
                 self._press_keys_sync(["cmd", "v"])
-                time.sleep(0.12)
+                # Give Electron/Chromium apps enough time to read NSPasteboard before restoring previous clipboard
+                time.sleep(0.25)
             finally:
                 if old_clip is not None:
                     try:
@@ -574,12 +576,21 @@ class MacOSExecutor:
             "alt": Quartz.kCGEventFlagMaskAlternate,
             "shift": Quartz.kCGEventFlagMaskShift,
         }
+        mod_keycodes = {
+            "cmd": 55,
+            "shift": 56,
+            "alt": 58,
+            "ctrl": 59,
+        }
         flags = 0
+        mods: list[str] = []
         main_keys: list[str] = []
         for k in keys:
             mod = MODIFIER_ALIASES.get(k)
             if mod is not None:
                 flags |= flag_map[mod]
+                if mod not in mods:
+                    mods.append(mod)
             else:
                 main_keys.append(k)
 
@@ -590,17 +601,34 @@ class MacOSExecutor:
         if keycode is None:
             raise ValueError(f"unsupported macOS key name: {key!r}")
 
+        # Press explicit modifier keyDown events first so Electron/Chromium (Feishu/Chrome/VS Code)
+        # recognizes shortcuts like cmd+v reliably rather than ignoring flag-only synthetic key events.
+        for mod in mods:
+            m_down = Quartz.CGEventCreateKeyboardEvent(None, mod_keycodes[mod], True)
+            Quartz.CGEventSetIntegerValueField(m_down, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
+            Quartz.CGEventSetFlags(m_down, flags)
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, m_down)
+        if mods:
+            time.sleep(0.015)
+
         down = Quartz.CGEventCreateKeyboardEvent(None, keycode, True)
         Quartz.CGEventSetIntegerValueField(down, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
         if flags:
             Quartz.CGEventSetFlags(down, flags)
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
-        time.sleep(0.02)
+        time.sleep(0.025)
         up = Quartz.CGEventCreateKeyboardEvent(None, keycode, False)
         Quartz.CGEventSetIntegerValueField(up, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
         if flags:
             Quartz.CGEventSetFlags(up, flags)
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
+
+        if mods:
+            time.sleep(0.015)
+            for mod in reversed(mods):
+                m_up = Quartz.CGEventCreateKeyboardEvent(None, mod_keycodes[mod], False)
+                Quartz.CGEventSetIntegerValueField(m_up, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
+                Quartz.CGEventPost(Quartz.kCGHIDEventTap, m_up)
 
 
 def _catmull_rom_smooth(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:

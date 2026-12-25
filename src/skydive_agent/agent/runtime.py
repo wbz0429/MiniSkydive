@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from dataclasses import dataclass
 import inspect
 import io
 import math
@@ -52,6 +53,18 @@ _FAST_OUTPUT = (
     "or stream screen overlay lines followed by done, "
     'or reply with `say "..."` + `done` (never output `noop` to a direct user request). No thinking or prose.'
 )
+
+
+@dataclass
+class _SpeculativeVisionProbe:
+    """In-flight read-only speculative visual probe overlapped with an active observation turn."""
+
+    user_text: str
+    frame: ScreenFrame
+    messages: list[dict[str, Any]]
+    queue: asyncio.Queue[str | None]
+    task: asyncio.Task[None]
+    started_at: float
 
 _URGENT_PARTIAL_KEYWORDS = (
     "停", "暂停", "取消", "算了", "松手", "放开", "放行", "别动",
@@ -185,10 +198,13 @@ class SkyDiveRuntime:
         self._async_reflect_last_step: int = 0
         self._async_reflect_dirty: bool = False
         self._final_speech_seq: int = 0
+        self._last_speech_wall_m: float = 0.0
         # System-0 Cerebellar 8 Hz Visual Servoing Tracker (active only during mouse_down on moving targets)
         self._servo = VisualServoTracker()
         self._mouse_button_held: bool = False
         self._servo_busy: bool = False
+        # Live fast-turn RTT telemetry (EMA in ms) for self-calibrated real-time anticipation
+        self._ema_fast_ttft_ms: float = 0.0
 
     @property
     def session_id(self) -> str:
@@ -1022,6 +1038,7 @@ class SkyDiveRuntime:
             self._speech_utterance_id += 1
             self._current_utterance_partials.clear()
             self._active_speech_onset_ts = onset_ts or time.time()
+            self._last_speech_wall_m = time.monotonic()
             if not ag.non_blocking_live_audio and self._state in ("running", "watching"):
                 self.set_soft_pause(True)
             return
@@ -1051,6 +1068,7 @@ class SkyDiveRuntime:
 
         if kind == "speech_final":
             self._final_speech_seq += 1
+            self._last_speech_wall_m = time.monotonic()
             eff_onset = onset_ts or self._active_speech_onset_ts or (time.time() - 0.8)
             # Only extract multi-frame visual onset timeline when speech actually references visual time/deictics
             timeline = self.extract_onset_timeline(eff_onset) if _needs_onset_visual_timeline(cleaned) else []
@@ -1081,8 +1099,13 @@ class SkyDiveRuntime:
                     self._live_stream_notes = self._live_stream_notes[-8:]
                 if timeline or not _is_urgent_interrupt_partial(cleaned):
                     self._async_reflect_dirty = True
-                self._live_speech_event.set()
-                self._live_stream_event.set()
+                # Only trigger the emergency Motor Cancel Barrier if the final utterance is NOT an explicit
+                # continuation/negated-stop phrase (e.g. '不要停继续', 'keep going') — still logged in stream notes!
+                low_cleaned = cleaned.lower()
+                is_continue_only = any(neg in low_cleaned for neg in _NEGATED_STOP_PHRASES) and not timeline
+                if not is_continue_only:
+                    self._live_speech_event.set()
+                    self._live_stream_event.set()
                 self.set_soft_pause(False)
                 return
 
@@ -1134,16 +1157,29 @@ class SkyDiveRuntime:
         cls,
         frames: list[ScreenFrame],
         max_frames: int = 5,
+        *,
+        motion_edge: int = 560,
+        live_edge: int = 800,
     ) -> tuple[ScreenFrame | None, list[ScreenFrame]]:
         """Select up to `max_frames` chronological frames (`primary`, `extras`) for temporal motion grounding.
 
-        Intermediate trajectory frames are compacted to 768px max-edge to minimize token overhead while
-        keeping the final live frame at full resolution for exact pixel coordinate grounding.
+        Intermediate trajectory frames are compacted to `motion_edge` to minimize token overhead while
+        keeping the final live frame crisp (`live_edge`) for exact pixel coordinate grounding.
         """
         if not frames:
             return None, []
         if len(frames) == 1 or max_frames <= 1:
-            return frames[-1], []
+            final_fr = frames[-1]
+            cf = cls._downscale_frame(final_fr, live_edge, jpeg_quality=55) if live_edge > 0 else final_fr
+            return ScreenFrame(
+                jpeg_bytes=cf.jpeg_bytes,
+                width=cf.width,
+                height=cf.height,
+                seq=final_fr.seq,
+                ts=final_fr.ts,
+                mime_type=cf.mime_type,
+                saved_path=final_fr.saved_path,
+            ), []
         if len(frames) <= max_frames:
             picked = list(frames)
         else:
@@ -1154,11 +1190,11 @@ class SkyDiveRuntime:
                 if idx not in seen:
                     seen.add(idx)
                     picked.append(frames[idx])
-        # Compact intermediate trajectory frames to `motion_frame_max_edge` (default 560px)
-        # while keeping the final live frame at `model_frame_max_edge` (default 800px) for exact pixel grounding.
+        eff_motion_edge = motion_edge if motion_edge > 0 else 560
+        eff_live_edge = live_edge if live_edge > 0 else 800
         compacted: list[ScreenFrame] = []
         for fr in picked[:-1]:
-            c = cls._downscale_frame(fr, 560, jpeg_quality=50)
+            c = cls._downscale_frame(fr, eff_motion_edge, jpeg_quality=50)
             compacted.append(
                 ScreenFrame(
                     jpeg_bytes=c.jpeg_bytes,
@@ -1171,7 +1207,7 @@ class SkyDiveRuntime:
                 )
             )
         final_fr = picked[-1]
-        cf = cls._downscale_frame(final_fr, 800, jpeg_quality=55)
+        cf = cls._downscale_frame(final_fr, eff_live_edge, jpeg_quality=55)
         compacted.append(
             ScreenFrame(
                 jpeg_bytes=cf.jpeg_bytes,
@@ -1191,13 +1227,15 @@ class SkyDiveRuntime:
         speech: str | None = None,
         frame: ScreenFrame | None = None,
         change_ratio: float = 0.0,
-        wake_speech: bool = True,
+        wake_speech: bool | None = None,
     ) -> None:
         """Feed live incremental speech or visual screen changes directly into an active inference loop."""
         wake_needed = False
         if speech and speech.strip():
-            self._live_stream_notes.append(f"Live partial speech: {speech.strip()}")
-            if wake_speech:
+            cleaned_speech = speech.strip()
+            self._live_stream_notes.append(f"Live partial speech: {cleaned_speech}")
+            eff_wake = _is_urgent_interrupt_partial(cleaned_speech) if wake_speech is None else bool(wake_speech)
+            if eff_wake:
                 self._live_speech_event.set()
                 wake_needed = True
         if frame is not None:
@@ -1205,7 +1243,7 @@ class SkyDiveRuntime:
                 self._live_stream_frames.append(frame)
                 if len(self._live_stream_frames) > 24:
                     self._live_stream_frames = self._live_stream_frames[-24:]
-            if change_ratio >= 0.045:
+            if change_ratio >= 0.030:
                 self._live_stream_notes.append(f"Live screen changed ({change_ratio * 100:.1f}%, seq={frame.seq})")
                 wake_needed = True
         if len(self._live_stream_notes) > 8:
@@ -1273,6 +1311,41 @@ class SkyDiveRuntime:
                 print(f"[PREFILL WARN] {exc}", flush=True)
 
         self._prefill_task = asyncio.create_task(_run_prefill())
+
+    def _is_continuous_visual_stream(self) -> bool:
+        """True only when the screen is an active continuous animation/video (NOT a static UI or discrete slideshow)
+        and no live speech was heard recently. Samples two ~0.35s spans from `_frame_ring` using 100% raw pixels."""
+        if self._last_speech_wall_m > 0.0 and (time.monotonic() - self._last_speech_wall_m) < 6.0:
+            return False
+        if len(self._frame_ring) < 3:
+            return False
+        newest = self._frame_ring[-1]
+        # Pick a mid frame ~0.20..0.75s before newest, and an older frame ~0.20..0.75s before mid
+        mid: ScreenFrame | None = None
+        for cand in reversed(self._frame_ring):
+            dt = newest.ts - cand.ts
+            if dt >= 0.20:
+                mid = cand
+                break
+        if mid is None:
+            # Fallback for fast unit tests pushing frames ~0.12s apart
+            f1, f2, f3 = self._frame_ring[-3], self._frame_ring[-2], self._frame_ring[-1]
+            if (f3.ts - f1.ts) > 1.8:
+                return False
+            return (
+                self._visual_diff_ratio(f1.jpeg_bytes, f2.jpeg_bytes) >= 0.025
+                and self._visual_diff_ratio(f2.jpeg_bytes, f3.jpeg_bytes) >= 0.025
+            )
+        older: ScreenFrame | None = None
+        for cand in reversed(self._frame_ring):
+            if (mid.ts - cand.ts) >= 0.20:
+                older = cand
+                break
+        if older is None or (newest.ts - older.ts) > 2.2:
+            return False
+        d1 = self._visual_diff_ratio(older.jpeg_bytes, mid.jpeg_bytes)
+        d2 = self._visual_diff_ratio(mid.jpeg_bytes, newest.jpeg_bytes)
+        return d1 >= 0.025 and d2 >= 0.025
 
     @staticmethod
     def _visual_diff_ratio(prev_jpg: bytes | None, curr_jpg: bytes) -> float:
@@ -1453,12 +1526,24 @@ class SkyDiveRuntime:
         recalled_history = ""
         pending_fast_frame: ScreenFrame | None = None
         pending_fast_summary = ""
+        last_action_wall_ts: float = 0.0
+        last_injected_bb_ts: float = 0.0
         post_action_stale_note = ""
         recent_signatures: list[str] = []
         stagnant_repeat_count = 0
         last_step_jpg: bytes | None = initial_frame.jpeg_bytes if initial_frame is not None else None
         consecutive_waits = 0
+        consecutive_speech_aborts = 0
+        last_step_was_press_only = False
+        spec_queue: deque[_SpeculativeVisionProbe] = deque()
         from_reflect = False
+
+        async def _clear_spec_queue() -> None:
+            while spec_queue:
+                pr = spec_queue.popleft()
+                if not pr.task.done():
+                    pr.task.cancel()
+                    await asyncio.gather(pr.task, return_exceptions=True)
         post_think_frames: list[ScreenFrame] = []
         final_status = "max_steps"
         acted_any = (not proactive_watch) and (not early_partial)
@@ -1493,6 +1578,18 @@ class SkyDiveRuntime:
                 pin_turn = False
                 step_consumed_notes: list[str] = []
                 had_urgent_in_prompt = False
+                promoted_probe: _SpeculativeVisionProbe | None = None
+                if spec_queue:
+                    if (
+                        not self._live_speech_event.is_set()
+                        and not self._pending_voice_timelines
+                        and not self._cancel_event.is_set()
+                        and not self._servo.active
+                        and not self._mouse_button_held
+                    ):
+                        promoted_probe = spec_queue.popleft()
+                    else:
+                        await _clear_spec_queue()
 
                 def _res_note(fr: ScreenFrame | None) -> str:
                     if fr is None:
@@ -1501,7 +1598,14 @@ class SkyDiveRuntime:
                         return f"Screenshot resolution: {fr.width}x{fr.height} pixels (X in 0..{fr.width}, Y in 0..{fr.height}).\n"
                     return "Coordinates: normalized 0..1000.\n"
 
-                if step == 1 and instant_clear:
+                if promoted_probe is not None:
+                    attach_frame = promoted_probe.frame
+                    fast_user_text = promoted_probe.user_text
+                    pending_fast_frame = None
+                    pending_fast_summary = ""
+                    self._live_stream_frames.clear()
+                    self._live_stream_notes.clear()
+                elif step == 1 and instant_clear:
                     fast_user_text = f"[MODE: FAST_ACTION]\nUser request ({source}): {goal}"
                 elif step == 1 and early_partial:
                     attach_frame = initial_frame
@@ -1577,19 +1681,28 @@ class SkyDiveRuntime:
                         live_frames.append(pending_fast_frame)
                         live_frames.sort(key=lambda fr: (fr.ts, fr.seq))
                     pending_fast_frame = None
+                    is_cont_video = self._is_continuous_visual_stream()
                     motion_note = ""
                     if len(live_frames) >= 2:
                         had_live_motion = True
+                        # Continuous animation/video streams use 1 compact 640px live frame for sub-second RTT;
+                        # discrete motion/desktop/photo turns keep crisp 800px (`model_frame_max_edge`)!
+                        use_fast_video = is_cont_video and self.cfg.agent.speculative_vision_pipeline
+                        eff_max_motion = 1 if use_fast_video else max(1, int(self.cfg.agent.motion_max_frames))
+                        eff_live_edge = 640 if use_fast_video else int(self.cfg.agent.model_frame_max_edge or 800)
                         attach_frame, attach_extra_frames = self._sample_motion_frames(
                             live_frames,
-                            max_frames=max(2, int(self.cfg.agent.motion_max_frames)),
+                            max_frames=eff_max_motion,
+                            motion_edge=int(self.cfg.agent.motion_frame_max_edge),
+                            live_edge=eff_live_edge,
                         )
                         shown_frames = ([attach_frame] if attach_frame else []) + attach_extra_frames
-                        seq_desc = " -> ".join(f"seq={f.seq}@{f.ts_str}" for f in shown_frames)
-                        motion_note = (
-                            f"Motion sequence attached ({len(shown_frames)} chronological frames: {seq_desc}; "
-                            "the last attached image is the current live screen).\n"
-                        )
+                        if len(shown_frames) >= 2:
+                            seq_desc = " -> ".join(f"seq={f.seq}@{f.ts_str}" for f in shown_frames)
+                            motion_note = (
+                                f"Motion sequence attached ({len(shown_frames)} chronological frames: {seq_desc}; "
+                                "the last attached image is the current live screen).\n"
+                            )
                     elif len(live_frames) == 1:
                         attach_frame = self._prepare_model_frame(live_frames[0])
                     else:
@@ -1606,20 +1719,37 @@ class SkyDiveRuntime:
                     )
                     self._live_speech_event.clear()
                     plan_line = f"Active plan from planner: {active_plan}\n" if active_plan else ""
-                    res_frame = attach_extra_frames[-1] if attach_extra_frames else attach_frame
-                    fast_user_text = (
-                        f"[MODE: FAST_ACTION]\n"
-                        f"Timestamp: {format_ts()}\n"
-                        f"Goal: {goal}\n"
-                        f"{_res_note(res_frame)}"
-                        f"Step: {step}/{self.cfg.agent.max_steps_per_task} (fast {burst_steps}/{self.cfg.agent.fast_burst_max_steps})\n"
-                        f"Previous action: {pending_fast_summary}\n"
-                        f"{motion_note}"
-                        f"{post_action_stale_note}{stream_notes}"
-                        f"{plan_line}"
-                        "Inspect the latest screenshot and stream updates. If complete, emit `done \"brief summary\"`. "
-                        + _FAST_OUTPUT
+                    rtt_part = f" | RTT~{int(round(self._ema_fast_ttft_ms))}ms" if self._ema_fast_ttft_ms >= 50.0 else ""
+                    ago_tag = (
+                        f" ({max(0.0, time.monotonic() - last_action_wall_ts):.1f}s ago)"
+                        if last_action_wall_ts > 0.0
+                        else ""
                     )
+                    res_frame = attach_extra_frames[-1] if attach_extra_frames else attach_frame
+                    if is_cont_video and self.cfg.agent.speculative_vision_pipeline:
+                        res_part = f" | {res_frame.width}x{res_frame.height}" if res_frame is not None else ""
+                        fast_user_text = (
+                            f"[MODE: FAST_ACTION] {format_ts()} | s={step}/{self.cfg.agent.max_steps_per_task}{res_part}{rtt_part}\n"
+                            f"Prev{ago_tag}: {pending_fast_summary}\n"
+                            f"{motion_note}"
+                            f"{post_action_stale_note}{stream_notes}"
+                            f"{plan_line}"
+                            "Next command (or `done`). No prose."
+                        )
+                    else:
+                        fast_user_text = (
+                            f"[MODE: FAST_ACTION]\n"
+                            f"Timestamp: {format_ts()}\n"
+                            f"Goal: {goal}\n"
+                            f"{_res_note(res_frame)}"
+                            f"Step: {step}/{self.cfg.agent.max_steps_per_task} (fast {burst_steps}/{self.cfg.agent.fast_burst_max_steps}){rtt_part}\n"
+                            f"Previous action{ago_tag}: {pending_fast_summary}\n"
+                            f"{motion_note}"
+                            f"{post_action_stale_note}{stream_notes}"
+                            f"{plan_line}"
+                            "Inspect the latest screenshot and stream updates. If complete, emit `done \"brief summary\"`. "
+                            + _FAST_OUTPUT
+                        )
                     pending_fast_summary = ""
                 else:
                     # Previous reflect turn already appended the pre-think screenshot & JSON plan.
@@ -1669,7 +1799,9 @@ class SkyDiveRuntime:
                     recalled_history = ""
 
                 # H2: Attach Audio-Onset Deduplicated Visual Timeline whenever voice onset crossed visual changes
-                if self._pending_voice_timelines and not early_partial and not proactive_watch:
+                if promoted_probe is not None:
+                    pass
+                elif self._pending_voice_timelines and not early_partial and not proactive_watch:
                     v_text, v_onset, v_timeline = self._pending_voice_timelines.pop(-1)
                     self._pending_voice_timelines.clear()
                     if v_timeline:
@@ -1726,15 +1858,19 @@ class SkyDiveRuntime:
                     fast_user_text = servo_note + fast_user_text
 
                 # H1: Inject validated Asynchronous System-2 Symbolic Blackboard with Frame-ID / Epoch CAS
+                # Deduplicate across steps so unchanged blackboards don't bloat prompt tokens (still in KV cache!).
                 if (
-                    self._blackboard is not None
+                    promoted_probe is None
+                    and self._blackboard is not None
                     and self._blackboard.plan_epoch == run_epoch
                     and not early_partial
                     and not proactive_watch
+                    and (self._blackboard.updated_at != last_injected_bb_ts or timeline_barrier_retry or from_reflect)
                 ):
                     bb_block = self._blackboard.format_for_fast(current_frame_seq=self._frame_seq)
                     if bb_block:
                         fast_user_text = bb_block + fast_user_text
+                        last_injected_bb_ts = self._blackboard.updated_at
 
                 latest_attached = attach_extra_frames[-1] if attach_extra_frames else attach_frame
                 if latest_attached is not None:
@@ -1742,15 +1878,27 @@ class SkyDiveRuntime:
                 post_action_stale_note = ""
                 ephemeral_probe = step == 1 and (proactive_watch or early_partial)
 
-                # Mid-task hysteresis block image pruning: prevent multi-MB HTTP upload bloat & 2.3s TTFT spikes
+                # Mid-task hysteresis block image pruning: prevent multi-MB HTTP upload bloat & 1.3s+ TTFT spikes
                 max_ctx_imgs = int(self.cfg.agent.max_context_images)
+                cur_imgs = self.memory.stats()["attached_images"]
                 if (
-                    max_ctx_imgs > 0
+                    promoted_probe is None
+                    and max_ctx_imgs > 0
                     and not ephemeral_probe
                     and not getattr(self.llm, "_dedup_enabled", False)
-                    and self.memory.stats()["attached_images"] >= max_ctx_imgs
+                    and cur_imgs >= max_ctx_imgs
                 ):
+                    await _clear_spec_queue()
                     self.memory.prune_old_images(keep_recent_frames=max(2, int(self.cfg.agent.prune_keep_images)))
+                    last_injected_bb_ts = 0.0
+                elif (
+                    promoted_probe is not None
+                    and max_ctx_imgs > 0
+                    and not getattr(self.llm, "_dedup_enabled", False)
+                    and cur_imgs >= max_ctx_imgs + 4
+                ):
+                    # Discard queued probes ahead of this step so the NEXT step prunes cleanly on a fresh prefix
+                    await _clear_spec_queue()
 
                 def _commit_ephemeral_user() -> None:
                     if self.memory.append_user(
@@ -1784,6 +1932,7 @@ class SkyDiveRuntime:
                 start_utterance_id = self._speech_utterance_id
                 stale_speech_aborted = False
                 timeline_barrier_retry = False
+                stream_done = asyncio.Event()
 
                 async def executor_worker() -> None:
                     nonlocal timeline_barrier_retry
@@ -1858,14 +2007,29 @@ class SkyDiveRuntime:
                             # - Scheduled wait inside a motor chunk (followed by another queued action):
                             #   waits the exact requested cooldown/timing duration, aborting in <1ms ONLY on
                             #   live speech (Motor Cancel Barrier) or task cancellation!
-                            # - Standalone observation wait (no queued follow-up): wakes on live speech OR
-                            #   major visual transitions (>=4.5%) with 180ms trajectory coalesce.
+                            # - Standalone observation wait (no queued follow-up): wakes immediately on live
+                            #   speech OR visual change (>=3.0%) with ZERO redundant post-wakeup dead sleep!
                             t_w0 = time.perf_counter()
                             wait_ms = max(50, min(int(cmd.args.get("ms", 500)), 2500))
-                            # Give the streaming SSE parser ~50ms to enqueue any immediately following chunk command
-                            if cmd_queue.empty() and wait_ms >= 150 and not self._live_speech_event.is_set():
-                                await asyncio.sleep(0.05)
+                            if cmd_queue.empty() and not stream_done.is_set() and wait_ms >= 100 and not self._live_speech_event.is_set():
+                                try:
+                                    await asyncio.wait_for(stream_done.wait(), timeout=0.04)
+                                except TimeoutError:
+                                    pass
                             has_followup = not cmd_queue.empty()
+                            # In zero-coalesce real-time reflex mode, skip redundant short trailing `wait <= 300ms`
+                            # right after a keypress (post-action capture already yields the fresh frame immediately!)
+                            if (
+                                not has_followup
+                                and self.cfg.agent.wait_coalesce_ms == 0
+                                and wait_ms <= 300
+                                and step_results
+                                and all(r.command.verb.lower() == "press" for r in step_results)
+                            ):
+                                res = ActionResult(command=cmd, ok=True, elapsed_ms=0.0)
+                                step_results.append(res)
+                                await self._emit("action.result", step=step, **res.to_dict())
+                                continue
                             rem_wait_s = max(0.01, (wait_ms / 1000.0) - (time.perf_counter() - t_w0))
                             if not self._live_speech_event.is_set() and not self._cancel_event.is_set():
                                 if has_followup:
@@ -1874,17 +2038,42 @@ class SkyDiveRuntime:
                                     except TimeoutError:
                                         pass
                                 else:
-                                    self._live_stream_event.clear()
-                                    try:
-                                        await asyncio.wait_for(self._live_stream_event.wait(), timeout=rem_wait_s)
-                                    except TimeoutError:
-                                        pass
-                                    rem_s = (wait_ms / 1000.0) - (time.perf_counter() - t_w0)
-                                    if not self._live_speech_event.is_set() and self._live_stream_frames and rem_s > 0.04:
+                                    # Zero-dead-sleep visual reflex: if wait_coalesce_ms==0 and a visually distinct
+                                    # frame ALREADY arrived in `_frame_ring` while the LLM was running, return in 0ms!
+                                    already_fresh = False
+                                    if (
+                                        self.cfg.agent.wait_coalesce_ms == 0
+                                        and wait_ms <= 300
+                                        and latest_attached is not None
+                                        and self._frame_ring
+                                    ):
+                                        newest_fr = self._frame_ring[-1]
+                                        if (
+                                            newest_fr.ts > latest_attached.ts + 0.35
+                                            and self._visual_diff_ratio(latest_attached.jpeg_bytes, newest_fr.jpeg_bytes) >= 0.03
+                                        ):
+                                            already_fresh = True
+                                    if not already_fresh:
+                                        self._live_stream_event.clear()
                                         try:
-                                            await asyncio.wait_for(self._live_speech_event.wait(), timeout=min(0.18, rem_s))
+                                            await asyncio.wait_for(self._live_stream_event.wait(), timeout=rem_wait_s)
                                         except TimeoutError:
                                             pass
+                                        coalesce_s = max(0.0, float(self.cfg.agent.wait_coalesce_ms) / 1000.0)
+                                        rem_s = (wait_ms / 1000.0) - (time.perf_counter() - t_w0)
+                                        if (
+                                            coalesce_s > 0.0
+                                            and not self._live_speech_event.is_set()
+                                            and self._live_stream_frames
+                                            and rem_s > 0.04
+                                        ):
+                                            try:
+                                                await asyncio.wait_for(
+                                                    self._live_speech_event.wait(),
+                                                    timeout=min(coalesce_s, rem_s),
+                                                )
+                                            except TimeoutError:
+                                                pass
                             if self._live_speech_event.is_set():
                                 speech_aborted_turn = True
                             res = ActionResult(
@@ -1953,24 +2142,164 @@ class SkyDiveRuntime:
 
                 async def _stream_llm_with_speech_cas() -> None:
                     nonlocal stale_speech_aborted
-                    async for delta in self.llm.stream_fast_action(action_messages):
-                        if self._cancel_event.is_set():
-                            break
-                        if self._final_speech_seq != start_speech_seq and not step_results:
-                            stale_speech_aborted = True
-                            break
-                        raw_chunks.append(delta)
-                        for cmd in parser.feed(delta):
-                            cmd_queue.put_nowait(cmd)
-                    if not self._cancel_event.is_set() and not stale_speech_aborted:
-                        for cmd in parser.flush():
-                            cmd_queue.put_nowait(cmd)
+                    try:
+                        if promoted_probe is not None:
+                            while True:
+                                delta = await promoted_probe.queue.get()
+                                if delta is None:
+                                    break
+                                if self._cancel_event.is_set():
+                                    break
+                                is_same_urgent = had_urgent_in_prompt and (self._speech_utterance_id == start_utterance_id)
+                                if (
+                                    self._final_speech_seq != start_speech_seq
+                                    and not step_results
+                                    and not is_same_urgent
+                                    and consecutive_speech_aborts == 0
+                                ):
+                                    stale_speech_aborted = True
+                                    break
+                                raw_chunks.append(delta)
+                                for cmd in parser.feed(delta):
+                                    cmd_queue.put_nowait(cmd)
+                            if not self._cancel_event.is_set() and not stale_speech_aborted:
+                                for cmd in parser.flush():
+                                    cmd_queue.put_nowait(cmd)
+                            if not promoted_probe.task.done():
+                                promoted_probe.task.cancel()
+                                await asyncio.gather(promoted_probe.task, return_exceptions=True)
+                            return
+                        async for delta in self.llm.stream_fast_action(action_messages):
+                            if self._cancel_event.is_set():
+                                break
+                            # Never let the final ASR of the SAME utterance self-abort an urgent-partial turn
+                            # that is ALREADY streaming the stop/release response, and never livelock >1 abort!
+                            is_same_urgent = had_urgent_in_prompt and (self._speech_utterance_id == start_utterance_id)
+                            if (
+                                self._final_speech_seq != start_speech_seq
+                                and not step_results
+                                and not is_same_urgent
+                                and consecutive_speech_aborts == 0
+                            ):
+                                stale_speech_aborted = True
+                                break
+                            raw_chunks.append(delta)
+                            for cmd in parser.feed(delta):
+                                cmd_queue.put_nowait(cmd)
+                        if not self._cancel_event.is_set() and not stale_speech_aborted:
+                            for cmd in parser.flush():
+                                cmd_queue.put_nowait(cmd)
+                    finally:
+                        stream_done.set()
+
+                # Multi-Stage Uniform Speculative Vision Pipeline: keeps up to `speculative_pipeline_depth`
+                # read-only visual probes staggered at `speculative_pipeline_delay_ms` (~330ms = 3 Hz!)
+                # while observing an actively changing screen. Strictly read-only: ALL queued probes are
+                # cancelled in <1ms if the current slot executes ANY real action or live speech arrives!
+                spec_feeder: asyncio.Task[None] | None = None
+                turn_started_at = promoted_probe.started_at if promoted_probe is not None else time.perf_counter()
+                can_pipeline = (
+                    self.cfg.agent.speculative_vision_pipeline
+                    and not ephemeral_probe
+                    and not early_partial
+                    and not proactive_watch
+                    and self._fresh_frame_provider is not None
+                    and not self._servo.active
+                    and not self._mouse_button_held
+                    and not self._live_speech_event.is_set()
+                    and not had_urgent_in_prompt
+                    and step >= 2
+                    and consecutive_waits >= 1
+                    and self._is_continuous_visual_stream()
+                    and latest_attached is not None
+                )
+                if can_pipeline:
+                    max_ahead = max(1, min(3, int(self.cfg.agent.speculative_pipeline_depth)))
+                    stagger_s = max(0.15, float(self.cfg.agent.speculative_pipeline_delay_ms) / 1000.0)
+                    base_msgs_for_spec = promoted_probe.messages if promoted_probe is not None else action_messages
+                    base_fr_for_spec = latest_attached
+
+                    async def _refill_spec_pipeline() -> None:
+                        while len(spec_queue) < max_ahead:
+                            last_t = spec_queue[-1].started_at if spec_queue else turn_started_at
+                            sleep_s = max(0.02, stagger_s - (time.perf_counter() - last_t))
+                            await asyncio.sleep(sleep_s)
+                            if (
+                                self._cancel_event.is_set()
+                                or self._live_speech_event.is_set()
+                                or self._pending_voice_timelines
+                                or self._servo.active
+                                or self._mouse_button_held
+                                or any(r.command.verb != "wait" for r in step_results)
+                                or not self._frame_ring
+                            ):
+                                return
+                            # Respect image pruning threshold so we don't pipeline over an unpruned large prefix
+                            if (
+                                max_ctx_imgs > 0
+                                and not getattr(self.llm, "_dedup_enabled", False)
+                                and (self.memory.stats()["attached_images"] + len(spec_queue)) >= max_ctx_imgs + 3
+                            ):
+                                return
+                            prev_fr = spec_queue[-1].frame if spec_queue else base_fr_for_spec
+                            prev_msgs = spec_queue[-1].messages if spec_queue else base_msgs_for_spec
+                            cand_fr = self._frame_ring[-1]
+                            if cand_fr.ts <= prev_fr.ts + 0.12:
+                                continue
+                            if self._visual_diff_ratio(prev_fr.jpeg_bytes, cand_fr.jpeg_bytes) < 0.025:
+                                return
+                            cand_fr = self._prepare_model_frame(cand_fr, max_edge=640, jpeg_quality=50) or cand_fr
+                            spec_rtt = f" | RTT~{int(round(self._ema_fast_ttft_ms))}ms" if self._ema_fast_ttft_ms >= 50.0 else ""
+                            spec_step_num = step + 1 + len(spec_queue)
+                            spec_text = (
+                                f"[MODE: FAST_ACTION] {format_ts(cand_fr.ts)} | s={spec_step_num}/{self.cfg.agent.max_steps_per_task} | {cand_fr.width}x{cand_fr.height}{spec_rtt}\n"
+                                "Prev: wait 150 -> OK\n"
+                                "Next command (or `done`). No prose."
+                            )
+                            spec_msgs = list(prev_msgs) + [
+                                {"role": "assistant", "content": "wait 150"},
+                                self.memory._format_message("user", spec_text, [cand_fr]),
+                            ]
+                            probe_q: asyncio.Queue[str | None] = asyncio.Queue()
+
+                            async def _stream_spec(msgs_ref: list[dict[str, Any]], q_ref: asyncio.Queue[str | None]) -> None:
+                                try:
+                                    async for d in self.llm.stream_fast_action(msgs_ref):
+                                        q_ref.put_nowait(d)
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception:
+                                    pass
+                                finally:
+                                    q_ref.put_nowait(None)
+
+                            probe_task = asyncio.create_task(_stream_spec(spec_msgs, probe_q))
+                            spec_queue.append(
+                                _SpeculativeVisionProbe(
+                                    user_text=spec_text,
+                                    frame=cand_fr,
+                                    messages=spec_msgs,
+                                    queue=probe_q,
+                                    task=probe_task,
+                                    started_at=time.perf_counter(),
+                                )
+                            )
+
+                    spec_feeder = asyncio.create_task(_refill_spec_pipeline())
+
+                async def _stop_spec_feeder(*, clear_queue: bool) -> None:
+                    if spec_feeder is not None and not spec_feeder.done():
+                        spec_feeder.cancel()
+                        await asyncio.gather(spec_feeder, return_exceptions=True)
+                    if clear_queue:
+                        await _clear_spec_queue()
 
                 worker = asyncio.create_task(executor_worker())
                 try:
                     if step == 1 and instant_clear:
                         raw_chunks.append(instant_clear.raw)
                         cmd_queue.put_nowait(instant_clear)
+                        stream_done.set()
                     else:
                         # True In-Flight HTTP Speech CAS: race the LLM stream against live speech interrupts
                         # BEFORE any token executes — debounced so a turn ALREADY responding to an urgent partial
@@ -1980,26 +2309,36 @@ class SkyDiveRuntime:
                             self.cfg.agent.non_blocking_live_audio
                             and not ephemeral_probe
                             and not had_urgent_in_prompt
+                            and consecutive_speech_aborts == 0
                         )
                         if can_abort_inflight:
                             speech_wait = asyncio.create_task(self._live_speech_event.wait())
-                            done_set, _ = await asyncio.wait(
-                                {stream_task, speech_wait},
-                                return_when=asyncio.FIRST_COMPLETED,
-                            )
-                            if speech_wait in done_set and not stream_task.done() and not step_results and not raw_chunks:
-                                stale_speech_aborted = True
-                                stream_task.cancel()
-                                await asyncio.gather(stream_task, return_exceptions=True)
-                            else:
-                                speech_wait.cancel()
-                                await asyncio.gather(speech_wait, return_exceptions=True)
-                                await stream_task
+                            try:
+                                done_set, _ = await asyncio.wait(
+                                    {stream_task, speech_wait},
+                                    return_when=asyncio.FIRST_COMPLETED,
+                                )
+                                if speech_wait in done_set and not stream_task.done() and not step_results and not raw_chunks:
+                                    stale_speech_aborted = True
+                                    stream_task.cancel()
+                                    await asyncio.gather(stream_task, return_exceptions=True)
+                                else:
+                                    speech_wait.cancel()
+                                    await asyncio.gather(speech_wait, return_exceptions=True)
+                                    await stream_task
+                            finally:
+                                if not speech_wait.done():
+                                    speech_wait.cancel()
+                                    await asyncio.gather(speech_wait, return_exceptions=True)
                         else:
                             await stream_task
                     cmd_queue.put_nowait(None)
                     await worker
                 except BaseException:
+                    await _stop_spec_feeder(clear_queue=True)
+                    if promoted_probe is not None and not promoted_probe.task.done():
+                        promoted_probe.task.cancel()
+                        await asyncio.gather(promoted_probe.task, return_exceptions=True)
                     worker.cancel()
                     await asyncio.gather(worker, return_exceptions=True)
                     # Lossless interrupt commit: record already-executed lines so KV cache & action state stay intact!
@@ -2022,6 +2361,12 @@ class SkyDiveRuntime:
 
                 fast_usage = {} if instant_clear and step == 1 else dict(self.llm.last_usage)
                 ttft_ms = 0.0 if instant_clear and step == 1 else self.llm.last_ttft_ms
+                if ttft_ms is not None and ttft_ms > 20.0:
+                    self._ema_fast_ttft_ms = (
+                        float(ttft_ms)
+                        if self._ema_fast_ttft_ms <= 0.0
+                        else (0.65 * self._ema_fast_ttft_ms + 0.35 * float(ttft_ms))
+                    )
                 self.memory.record_usage(fast_usage)
                 raw_action_text = "".join(raw_chunks).strip() or "noop"
                 self.history.log_actions(step, raw_action_text, step_results, ttft_ms=ttft_ms)
@@ -2087,6 +2432,9 @@ class SkyDiveRuntime:
                     await self._emit("task.started", goal=f"[Proactive] {first_summary[:80]}", source="screen_watch")
 
                 if stale_speech_aborted or timeline_barrier_retry:
+                    if stale_speech_aborted:
+                        consecutive_speech_aborts += 1
+                    await _stop_spec_feeder(clear_queue=True)
                     # Preserve speech notes that were consumed by the aborted turn so homophone context is never lost!
                     if stale_speech_aborted and step_consumed_notes:
                         self._live_stream_notes = (step_consumed_notes + self._live_stream_notes)[-8:]
@@ -2106,6 +2454,7 @@ class SkyDiveRuntime:
                     })
                     continue
 
+                consecutive_speech_aborts = 0
                 had_gui_action = any(
                     r.command.verb not in ("say", "done", "noop", "escalate", *_OVERLAY_VERBS) for r in step_results
                 )
@@ -2121,10 +2470,21 @@ class SkyDiveRuntime:
                     if len(recent_action_strs) > 24:
                         recent_action_strs = recent_action_strs[-24:]
                 speech_interrupted_fast = self._live_speech_event.is_set()
+                last_step_was_press_only = bool(step_results) and all(
+                    r.command.verb.lower() in ("press", "wait") for r in step_results
+                ) and any(r.command.verb.lower() == "press" for r in step_results)
+                if had_gui_action and not is_pure_wait:
+                    last_action_wall_ts = time.monotonic()
                 if had_gui_action and not is_pure_wait and not speech_interrupted_fast and self.cfg.agent.post_action_settle_ms > 0 and not self.cfg.agent.dry_run:
                     fast_verbs = {"move", "mouse_down", "mouse_up", "press", "click", "hotkey"}
+                    is_key_only = all(r.command.verb.lower() == "press" for r in step_results)
                     is_realtime_verb = all(r.command.verb.lower() in fast_verbs for r in step_results)
-                    eff_settle_ms = min(self.cfg.agent.post_action_settle_ms, 45) if (is_realtime_verb and self._fresh_frame_provider is not None) else self.cfg.agent.post_action_settle_ms
+                    if is_key_only and self._fresh_frame_provider is not None:
+                        eff_settle_ms = min(self.cfg.agent.post_action_settle_ms, 20)
+                    elif is_realtime_verb and self._fresh_frame_provider is not None:
+                        eff_settle_ms = min(self.cfg.agent.post_action_settle_ms, 45)
+                    else:
+                        eff_settle_ms = self.cfg.agent.post_action_settle_ms
                     await asyncio.sleep(eff_settle_ms / 1000.0)
 
                 post_frame: ScreenFrame | None = None
@@ -2168,10 +2528,15 @@ class SkyDiveRuntime:
                     # Consecutive `wait` steps are normal when observing live motion; allow extended fast observation
                     # while frames are actively changing so slow reflection never interrupts mid-animation.
                     consecutive_waits += 1
+                    if consecutive_waits >= 2:
+                        recent_signatures.clear()
                     stagnant_repeat_count = 0
                     cycle_len = 0
-                    active_motion_now = had_live_motion or bool(self._live_stream_frames) or (attach_frame is not None and step > 1)
-                    wait_cap = 24 if (had_live_motion or bool(self._live_stream_frames)) else 10
+                    active_motion_now = had_live_motion or bool(self._live_stream_frames) or (promoted_probe is not None) or (attach_frame is not None and step > 1)
+                    if self.cfg.agent.speculative_vision_pipeline and active_motion_now:
+                        wait_cap = 48
+                    else:
+                        wait_cap = 24 if (had_live_motion or bool(self._live_stream_frames)) else 10
                     repeated_same_action = consecutive_waits >= wait_cap
                     if active_motion_now and burst_steps >= self.cfg.agent.fast_burst_max_steps - 1 and consecutive_waits < wait_cap:
                         burst_steps = max(1, self.cfg.agent.fast_burst_max_steps - 2)
@@ -2249,6 +2614,14 @@ class SkyDiveRuntime:
                 )
 
                 if not fast_stopped:
+                    # Keep queued speculative probes ONLY if the current slot was a pure `wait` with zero
+                    # speech interrupts (strictly zero double-actions!); otherwise cancel & clear ALL in <1ms!
+                    keep_spec = (
+                        is_pure_wait
+                        and not speech_interrupted_fast
+                        and not self._pending_voice_timelines
+                    )
+                    await _stop_spec_feeder(clear_queue=not keep_spec)
                     # Keep running in the ultra-fast no-CoT closed loop until Fast finishes, loops, or hits burst cap!
                     pending_fast_frame = post_frame
                     summary = "; ".join(
@@ -2267,6 +2640,7 @@ class SkyDiveRuntime:
                     })
                     continue
 
+                await _stop_spec_feeder(clear_queue=True)
                 # Smart reflection policy:
                 #   - A successful overlay-only turn is complete even in always-reflect mode.
                 #   - For ANY task that executed GUI actions (or had errors/loops/empty stop), ALWAYS call
@@ -2647,6 +3021,7 @@ class SkyDiveRuntime:
                 "context": self.memory.stats(),
             }
         finally:
+            await _clear_spec_queue()
             if acted_any:
                 self.last_action_finished_at = time.monotonic()
             self._state = "idle"

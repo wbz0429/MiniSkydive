@@ -194,6 +194,12 @@ class AgentConfig:
     async_reflect_every_steps: int = 8
     # System-0 Cerebellar Visual Servoing (8 Hz raw-pixel tracking during active mouse_down on moving targets)
     visual_servo_on_hold: bool = False
+    # Post-visual-wakeup coalesce window inside standalone `wait` (180ms default collects bursts; 0ms = instant reflex)
+    wait_coalesce_ms: int = 180
+    # Double-buffered / multi-stage speculative vision pipelining during pure visual-observation `wait` streams
+    speculative_vision_pipeline: bool = False
+    speculative_pipeline_delay_ms: int = 330
+    speculative_pipeline_depth: int = 2
     # Streaming partial-speech speculative early execution
     early_action_on_partial: bool = True
     early_action_min_chars: int = 3

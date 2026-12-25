@@ -6,6 +6,9 @@ import io
 import json
 import time
 
+from pathlib import Path
+from typing import Any, AsyncIterator
+
 import httpx
 from PIL import Image
 
@@ -13,7 +16,7 @@ from skydive_agent.agent.reflector import BlackboardState, parse_blackboard_json
 from skydive_agent.agent.runtime import SkyDiveRuntime, _is_urgent_interrupt_partial, _needs_onset_visual_timeline
 from skydive_agent.config import AppConfig, LLMConfig
 from skydive_agent.context.history_store import HistoryStore
-from skydive_agent.llm.client import UnifiedDualModeLLM
+from skydive_agent.llm.client import LLMCallResult, UnifiedDualModeLLM
 from skydive_agent.types import ScreenFrame
 
 
@@ -196,3 +199,177 @@ def test_visual_servo_tracks_moving_card_and_ignores_static():
     assert abs(upd.y - 224) <= 12
     tracker.disengage()
     assert tracker.active is False
+
+
+def test_speculative_vision_pipeline_promotes_wait_and_discards_on_action(tmp_path: Path):
+    """Multi-stage speculative pipeline overlaps read-only visual probes during `wait` and cancels cleanly on actions."""
+    from skydive_agent.actions.executor import DryRunExecutor
+    from skydive_agent.audio.asr import MockASR
+
+    class _PipelinedMockLLM:
+        def __init__(self) -> None:
+            self.last_usage: dict[str, Any] = {}
+            self.last_ttft_ms: float | None = 50.0
+            self.calls: int = 0
+            self.max_concurrent: int = 0
+            self._in_flight: int = 0
+
+        async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+            self.calls += 1
+            idx = self.calls
+            self._in_flight += 1
+            self.max_concurrent = max(self.max_concurrent, self._in_flight)
+            try:
+                await asyncio.sleep(0.28 if idx in (2, 3) else 0.03)
+                if idx <= 3:
+                    yield "wait 150\n"
+                elif idx == 4:
+                    yield "press 1\n"
+                else:
+                    yield 'done "ok"\n'
+            finally:
+                self._in_flight -= 1
+
+        async def reflect_low_thinking(
+            self,
+            messages: list[dict[str, Any]],
+            *,
+            reasoning_effort_override: str | None = None,
+        ) -> LLMCallResult:
+            return LLMCallResult(
+                content='{"task_completed": true, "should_continue": false, "next_action_plan": ""}',
+                elapsed_ms=5.0,
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    async def _run() -> None:
+        cfg = AppConfig()
+        cfg.context.runs_dir = str(tmp_path / "runs")
+        cfg.agent.dry_run = True
+        cfg.agent.auto_capture_screen = False
+        cfg.agent.wait_coalesce_ms = 0
+        cfg.agent.speculative_vision_pipeline = True
+        cfg.agent.speculative_pipeline_delay_ms = 150
+        cfg.agent.speculative_pipeline_depth = 2
+        cfg.agent.async_reflect = True
+
+        colors = [(20, 20, 20), (200, 30, 30), (30, 200, 30), (30, 30, 200), (220, 220, 40), (220, 40, 220)]
+        idx_box = {"i": 0}
+
+        def _make_fr(seq: int) -> ScreenFrame:
+            c = colors[idx_box["i"] % len(colors)]
+            idx_box["i"] += 1
+            return _solid_frame(c, seq=seq, ts=time.time(), size=(320, 180))
+
+        llm = _PipelinedMockLLM()
+        rt = SkyDiveRuntime(
+            cfg,
+            llm=llm,
+            asr=MockASR(),
+            executor=DryRunExecutor(),
+            frame_provider=_make_fr,
+            fresh_frame_provider=_make_fr,
+        )
+        rt.record_ring_frame(_make_fr(1))
+        rt.record_ring_frame(_make_fr(2))
+        rt.record_ring_frame(_make_fr(3))
+
+        async def _feed_frames() -> None:
+            for k in range(2, 16):
+                await asyncio.sleep(0.08)
+                rt.record_ring_frame(_make_fr(k))
+
+        feeder = asyncio.create_task(_feed_frames())
+        try:
+            res = await rt.submit_text("Watch live visual cues", source="text", wait=True)
+        finally:
+            feeder.cancel()
+            await asyncio.gather(feeder, return_exceptions=True)
+        assert res["status"] == "completed"
+        assert llm.max_concurrent >= 2  # True overlapped speculative execution occurred!
+        # Verify press 1 executed exactly once (no double-action from speculative probes)
+        presses = [
+            a["raw"]
+            for st in res["steps"]
+            for a in st["actions"]
+            if a.get("verb") == "press"
+        ]
+        assert presses == ["press 1"]
+        await rt.aclose()
+
+    asyncio.run(_run())
+
+
+def test_continuous_stream_gate_and_negated_speech_non_interrupt(tmp_path: Path):
+    """Speculative pipeline activates ONLY on continuous visual motion without recent speech,
+    and negated continuation speech ('不要停继续') logs context without triggering emergency cancel."""
+    from skydive_agent.actions.executor import DryRunExecutor
+    from skydive_agent.audio.asr import MockASR
+
+    async def _run() -> None:
+        cfg = AppConfig()
+        cfg.context.runs_dir = str(tmp_path / "runs")
+        cfg.agent.dry_run = True
+        cfg.agent.auto_capture_screen = False
+        rt = SkyDiveRuntime(cfg, asr=MockASR(), executor=DryRunExecutor())
+
+        # Static slideshow frames (no consecutive diff) -> NOT a continuous video stream
+        t0 = time.time()
+        f_same = _solid_frame((40, 40, 40), seq=1, ts=t0, size=(320, 180))
+        rt.record_ring_frame(f_same)
+        rt.record_ring_frame(ScreenFrame(jpeg_bytes=f_same.jpeg_bytes, width=320, height=180, seq=2, ts=t0 + 0.2))
+        rt.record_ring_frame(ScreenFrame(jpeg_bytes=f_same.jpeg_bytes, width=320, height=180, seq=3, ts=t0 + 0.4))
+        assert rt._is_continuous_visual_stream() is False
+
+        # 3 rapidly changing distinct frames -> continuous visual stream!
+        rt.record_ring_frame(_solid_frame((200, 30, 30), seq=4, ts=t0 + 0.5, size=(320, 180)))
+        rt.record_ring_frame(_solid_frame((30, 200, 30), seq=5, ts=t0 + 0.65, size=(320, 180)))
+        rt.record_ring_frame(_solid_frame((30, 30, 200), seq=6, ts=t0 + 0.8, size=(320, 180)))
+        assert rt._is_continuous_visual_stream() is True
+
+        # Live speech disables continuous video pipelining AND negated continuation speech does not set cancel event
+        rt._state = "running"
+        rt._active_task = asyncio.create_task(asyncio.sleep(10.0))
+        try:
+            await rt.on_live_audio_event("speech_start", onset_ts=t0 + 0.9)
+            assert rt._is_continuous_visual_stream() is False
+            rt._live_speech_event.clear()
+            await rt.on_live_audio_event("speech_final", text="小诺别停继续打印", onset_ts=t0 + 0.9)
+            assert rt._live_speech_event.is_set() is False
+            assert any("小诺别停继续打印" in n for n in rt._live_stream_notes)
+
+            # Real urgent stop speech MUST still set the emergency interrupt event immediately!
+            await rt.on_live_audio_event("speech_final", text="小诺马上停下来", onset_ts=t0 + 1.1)
+            assert rt._live_speech_event.is_set() is True
+        finally:
+            rt._active_task.cancel()
+            await asyncio.gather(rt._active_task, return_exceptions=True)
+            rt._active_task = None
+            rt._state = "idle"
+            await rt.aclose()
+
+    asyncio.run(_run())
+
+
+def test_desktop_lock_screen_silence_and_filler_filter(monkeypatch):
+    """Desktop session suppresses ambient noise fillers and skips VAD/watch while macOS screen is locked."""
+    from skydive_agent.api import skydive_session as sess_mod
+
+    assert sess_mod._is_voice_filler("Mm.") is True
+    assert sess_mod._is_voice_filler("Well.") is True
+    assert sess_mod._is_voice_filler("So.") is True
+    assert sess_mod._is_voice_filler("嗯嗯。") is True
+    assert sess_mod._is_voice_filler("打开飞书") is False
+
+    # Verify lock-screen helper respects cache and Quartz mock cleanly
+    monkeypatch.setattr(sess_mod, "_LOCK_CACHE_TS", 0.0)
+    monkeypatch.setattr(sess_mod, "_LOCK_CACHE_VAL", False)
+    if sess_mod.sys.platform == "darwin":
+        import Quartz
+
+        monkeypatch.setattr(Quartz, "CGSessionCopyCurrentDictionary", lambda: {"CGSSessionScreenIsLocked": True})
+        assert sess_mod.is_macos_screen_locked(ttl_s=0.0) is True
+        monkeypatch.setattr(Quartz, "CGSessionCopyCurrentDictionary", lambda: {"CGSSessionScreenIsLocked": False})
+        assert sess_mod.is_macos_screen_locked(ttl_s=0.0) is False

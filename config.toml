@@ -22,14 +22,14 @@ reflect_max_tokens = 2048
 reflect_reasoning_effort = "low"
 
 [context]
-max_tokens = 131072  # 128K window (auto-clamps to server max_model_len if smaller)
+max_tokens = 65536  # 64K window: ~54K mid-task runway for heavy tasks + ~33K idle rollover keeps 7x24 TTFT ~1s
 reserve_output_tokens = 4096
 # Pure append-only until crossing threshold -> 100% KV-cache prefix hit!
-# Once full (or right after model finishes outputting above 85%), compact older history into a summary,
+# Once full (or right after model finishes outputting above 55%), compact older finished tasks into a summary,
 # retain recent fast/slow history tail, and immediately warm-prefill the fresh prefix in GPU KV cache.
-evict_high_ratio = 0.90
-rollover_idle_ratio = 0.85
-evict_target_ratio = 0.50
+evict_high_ratio = 0.88
+rollover_idle_ratio = 0.55
+evict_target_ratio = 0.45
 pin_prefix_tokens = 0
 keep_initial_frame = false
 compact_evicted_summary = true
@@ -60,7 +60,7 @@ api_key_env = "SKYDIVE_ASR_TOKEN"
 language = ""
 
 [agent]
-max_steps_per_task = 36
+max_steps_per_task = 240
 fast_burst_max_steps = 12
 reflect_mode = "always"  # "always" (verify EVERY real user task with slow model) | "smart"
 coord_space = "pixel"
@@ -78,17 +78,21 @@ active_stream_min_interval_s = 0.12
 active_stream_min_change_ratio = 0.012
 think_frame_interval_ms = 220
 watch_max_edge = 1024
-jpeg_quality = 60
+jpeg_quality = 55
 model_frame_max_edge = 800
-motion_frame_max_edge = 560
-motion_max_frames = 3
-max_context_images = 16
+motion_frame_max_edge = 480
+motion_max_frames = 2
+max_context_images = 14
 prune_keep_images = 6
 frame_ring_max_seconds = 12.0
 non_blocking_live_audio = true
 async_reflect = true
-async_reflect_every_steps = 8
+async_reflect_every_steps = 12
 visual_servo_on_hold = true
+wait_coalesce_ms = 0
+speculative_vision_pipeline = true
+speculative_pipeline_delay_ms = 380
+speculative_pipeline_depth = 2
 # Streaming partial-speech speculative early action (start safe prep before user finishes speaking)
 early_action_on_partial = true
 early_action_min_chars = 3

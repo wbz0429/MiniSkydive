@@ -45,9 +45,40 @@ from ..types import ActionCommand, ActionResult, EngineEvent, ScreenFrame
 MEDIA_HEADER = struct.Struct(">BdI")
 MODES = {"dry-run", "background", "drive"}
 _VOICE_FILLERS = {
-    "嗯", "啊", "呃", "哦", "唉", "喂", "うん", "ん", "あ",
-    "uh", "um", "hm", "hmm", "ah", "oh", "okay", "ok", "yeah", "yep", "yes", "no", "can", "too", "p", "a", "i",
+    "嗯", "啊", "呃", "哦", "唉", "喂", "嗯嗯", "哦哦", "啊啊", "うん", "ん", "あ",
+    "uh", "um", "hm", "hmm", "ah", "oh", "mm", "mmm", "mhm", "well", "so",
+    "okay", "ok", "yeah", "yep", "yes", "no", "can", "too", "p", "a", "i",
 }
+
+
+_LOCK_CACHE_TS: float = 0.0
+_LOCK_CACHE_VAL: bool = False
+
+
+def is_macos_screen_locked(*, ttl_s: float = 1.5) -> bool:
+    """Fast cached check for macOS lock-screen state (`CGSSessionScreenIsLocked`).
+
+    Prevents 7x24 desktop sessions from waking the LLM or firing proactive watches on ambient mic
+    noise while the user's Mac is locked. Always returns False on non-macOS hosts or errors.
+    """
+    global _LOCK_CACHE_TS, _LOCK_CACHE_VAL
+    if sys.platform != "darwin":
+        return False
+    now = time.monotonic()
+    if (now - _LOCK_CACHE_TS) < ttl_s:
+        return _LOCK_CACHE_VAL
+    locked = False
+    try:
+        import Quartz
+
+        info = Quartz.CGSessionCopyCurrentDictionary()
+        if isinstance(info, dict):
+            locked = bool(info.get("CGSSessionScreenIsLocked", False))
+    except Exception:
+        locked = False
+    _LOCK_CACHE_TS = now
+    _LOCK_CACHE_VAL = locked
+    return locked
 _INCOMPLETE_PARTIAL_PREFIXES = {
     "你好", "你好帮", "你好帮我", "你好帮我把", "你好请", "你好请帮我",
     "帮我", "帮我把", "帮我看", "帮我看看", "请帮我", "请帮我把", "请问", "我说的是", "我说", "我想", "那个", "就是",
@@ -406,9 +437,31 @@ class _SkydiveWireExecutor:
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=True)
             return await self._local_executor().execute(cmd, use_frame)
 
+        # On macOS live drive mode, execute CJK/long `type` and modifier `hotkey` locally via MacOSExecutor
+        # (uses pbcopy + explicit kVK_Command press/release + 250ms Electron settle, avoiding Chromium/Feishu
+        # dropping virtualKey=0 Unicode chunks or flag-only Cmd+V events) while preserving wire protocol for
+        # dry-run and short ASCII `type` commands.
+        target_kind = self._session._resolved_target()
+        if (
+            target_kind == "macos"
+            and sys.platform == "darwin"
+            and self._session.mode != "dry-run"
+            and (
+                (
+                    verb == "type"
+                    and (
+                        not str(cmd.args.get("text", "")).isascii()
+                        or "\n" in str(cmd.args.get("text", ""))
+                        or len(str(cmd.args.get("text", ""))) > 8
+                    )
+                )
+                or (verb == "hotkey" and len(cmd.args.get("keys") or []) >= 2)
+            )
+        ):
+            return await self._local_executor().execute(cmd, frame)
+
         # Android phone target (ADB) or headless/WebConsole session without an App ScreenCaptureKit stream:
         # execute touch/GUI/keyboard/wait actions directly via the resolved target executor.
-        target_kind = self._session._resolved_target()
         if (target_kind == "android" or self._session.latest_app_frame is None) and (
             verb == "done"
             or (
@@ -1206,6 +1259,13 @@ class SkydiveAppSession:
             # 24 kHz mono PCM16 from App MicStreamer
             if len(payload) % 2:
                 return
+            if (
+                self.live_on
+                and self.mode != "dry-run"
+                and self._resolved_target() == "macos"
+                and is_macos_screen_locked()
+            ):
+                return
             if self.live_on:
                 if self._realtime_active():
                     await self._ensure_realtime_bridge().push_audio_24k(payload)
@@ -1461,6 +1521,8 @@ class SkydiveAppSession:
 
         # Idle proactive screen watch: keep quiet unless Live is ON and change exceeds idle threshold.
         if not ag.proactive_screen_watch or not self.live_on or self._watch_paused_by_escape:
+            return
+        if self.mode != "dry-run" and self._resolved_target() == "macos" and is_macos_screen_locked():
             return
         # Adaptive idle backoff: stay at full 0.6s/3% responsiveness whenever user recently spoke/typed
         # or live narration is active (`_consecutive_watch_noops < 3`). After repeated idle `noop`s during

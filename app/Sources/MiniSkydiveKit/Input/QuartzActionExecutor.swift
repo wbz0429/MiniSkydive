@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 import CoreGraphics
@@ -199,57 +200,142 @@ public final class QuartzActionExecutor: @unchecked Sendable {
             return nil
 
         case .typeText(let text):
-            let utf16 = Array(text.utf16)
-            // Post in small chunks so macOS apps receive long CJK/Unicode strings reliably
-            var offset = 0
-            while offset < utf16.count {
-                let end = min(utf16.count, offset + 16)
-                var chunk = Array(utf16[offset..<end])
-                if let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
-                   let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) {
-                    down.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
-                    up.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+            // Electron/Chromium apps (Feishu, Lark, Chrome, Slack, VS Code) drop virtualKey=0 Unicode
+            // chunks — especially CJK/emoji and rich-text editors. Use NSPasteboard + explicit Cmd+V
+            // with safe clipboard restore for non-ASCII, multiline, or longer text.
+            let needsPaste = text.unicodeScalars.contains { !$0.isASCII } || text.contains("\n") || text.count > 8
+            if needsPaste {
+                let savedItems: [[NSPasteboard.PasteboardType: Data]] = DispatchQueue.main.sync {
+                    let pb = NSPasteboard.general
+                    var snapshot: [[NSPasteboard.PasteboardType: Data]] = []
+                    for item in pb.pasteboardItems ?? [] {
+                        var entry: [NSPasteboard.PasteboardType: Data] = [:]
+                        for t in item.types {
+                            if let d = item.data(forType: t) {
+                                entry[t] = d
+                            }
+                        }
+                        if !entry.isEmpty { snapshot.append(entry) }
+                    }
+                    pb.clearContents()
+                    pb.setString(text, forType: .string)
+                    return snapshot
+                }
+                usleep(50_000)
+                postKeyChord(keys: ["cmd", "v"])
+                usleep(260_000)
+                if !savedItems.isEmpty {
+                    DispatchQueue.main.sync {
+                        let pb = NSPasteboard.general
+                        pb.clearContents()
+                        let restored: [NSPasteboardItem] = savedItems.map { entry in
+                            let item = NSPasteboardItem()
+                            for (t, d) in entry {
+                                item.setData(d, forType: t)
+                            }
+                            return item
+                        }
+                        pb.writeObjects(restored)
+                    }
+                }
+                return nil
+            }
+            // Short pure-ASCII text: post 1 char at a time with real virtual keycode when available
+            for ch in text {
+                let lower = String(ch).lowercased()
+                let isUpper = ch.isUppercase
+                if let code = Self.keycodeMap[lower],
+                   let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
+                   let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) {
+                    if isUpper {
+                        down.flags = .maskShift
+                        up.flags = .maskShift
+                    }
                     down.setIntegerValueField(.eventSourceUserData, value: MiniSkydiveConstants.syntheticEventTag)
                     up.setIntegerValueField(.eventSourceUserData, value: MiniSkydiveConstants.syntheticEventTag)
                     down.post(tap: .cghidEventTap)
-                    usleep(6_000)
+                    usleep(8_000)
                     up.post(tap: .cghidEventTap)
+                } else {
+                    var utf16 = Array(String(ch).utf16)
+                    if let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+                       let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) {
+                        down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
+                        up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
+                        down.setIntegerValueField(.eventSourceUserData, value: MiniSkydiveConstants.syntheticEventTag)
+                        up.setIntegerValueField(.eventSourceUserData, value: MiniSkydiveConstants.syntheticEventTag)
+                        down.post(tap: .cghidEventTap)
+                        usleep(8_000)
+                        up.post(tap: .cghidEventTap)
+                    }
                 }
-                offset = end
-                usleep(10_000)
+                usleep(12_000)
             }
             return nil
 
         case .press(let keys):
-            var flags: CGEventFlags = []
-            var mainKey: String?
-            for k in keys {
-                switch k {
-                case "cmd", "command", "meta", "super": flags.insert(.maskCommand)
-                case "ctrl", "control": flags.insert(.maskControl)
-                case "alt", "opt", "option": flags.insert(.maskAlternate)
-                case "shift": flags.insert(.maskShift)
-                default: mainKey = k
-                }
-            }
-            guard let keyName = mainKey, let code = Self.keycodeMap[keyName] else {
-                return "unknown_key: \(keys.joined(separator: "+"))"
-            }
-            if let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
-               let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) {
-                down.flags = flags
-                up.flags = flags
-                down.setIntegerValueField(.eventSourceUserData, value: MiniSkydiveConstants.syntheticEventTag)
-                up.setIntegerValueField(.eventSourceUserData, value: MiniSkydiveConstants.syntheticEventTag)
-                down.post(tap: .cghidEventTap)
-                usleep(20_000)
-                up.post(tap: .cghidEventTap)
-            }
-            return nil
+            return postKeyChord(keys: keys)
 
         case .wait, .done:
             return nil
         }
+    }
+
+    @discardableResult
+    private func postKeyChord(keys: [String]) -> String? {
+        var flags: CGEventFlags = []
+        var modCodes: [CGKeyCode] = []
+        var mainKey: String?
+        for k in keys {
+            switch k {
+            case "cmd", "command", "meta", "super":
+                flags.insert(.maskCommand)
+                if !modCodes.contains(55) { modCodes.append(55) }
+            case "shift":
+                flags.insert(.maskShift)
+                if !modCodes.contains(56) { modCodes.append(56) }
+            case "alt", "opt", "option":
+                flags.insert(.maskAlternate)
+                if !modCodes.contains(58) { modCodes.append(58) }
+            case "ctrl", "control":
+                flags.insert(.maskControl)
+                if !modCodes.contains(59) { modCodes.append(59) }
+            default:
+                mainKey = k
+            }
+        }
+        guard let keyName = mainKey, let code = Self.keycodeMap[keyName] else {
+            return "unknown_key: \(keys.joined(separator: "+"))"
+        }
+        // Post explicit modifier keyDown/keyUp around the key so Electron/Chromium apps handle Cmd+V etc. reliably
+        for mc in modCodes {
+            if let mDown = CGEvent(keyboardEventSource: nil, virtualKey: mc, keyDown: true) {
+                mDown.flags = flags
+                mDown.setIntegerValueField(.eventSourceUserData, value: MiniSkydiveConstants.syntheticEventTag)
+                mDown.post(tap: .cghidEventTap)
+            }
+        }
+        if !modCodes.isEmpty { usleep(15_000) }
+        if let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
+           let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) {
+            down.flags = flags
+            up.flags = flags
+            down.setIntegerValueField(.eventSourceUserData, value: MiniSkydiveConstants.syntheticEventTag)
+            up.setIntegerValueField(.eventSourceUserData, value: MiniSkydiveConstants.syntheticEventTag)
+            down.post(tap: .cghidEventTap)
+            usleep(25_000)
+            up.post(tap: .cghidEventTap)
+        }
+        if !modCodes.isEmpty {
+            usleep(15_000)
+            for mc in modCodes.reversed() {
+                if let mUp = CGEvent(keyboardEventSource: nil, virtualKey: mc, keyDown: false) {
+                    mUp.setIntegerValueField(.eventSourceUserData, value: MiniSkydiveConstants.syntheticEventTag)
+                    mUp.post(tap: .cghidEventTap)
+                }
+            }
+        }
+        return nil
     }
 
     private func postMouse(_ type: CGEventType, at point: CGPoint, button: CGMouseButton, clickState: Int64 = 1) {

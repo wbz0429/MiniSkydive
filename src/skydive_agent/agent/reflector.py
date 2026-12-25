@@ -365,6 +365,11 @@ class PostActionReflector:
             f"{tl_instruction}"
             "Analyze the live goal, visual state, and voice stream. Maintain an accurate symbolic world state "
             "(tracking rules, entity/target bindings, voice updates, negations/distractors, and progress). "
+            "PHYSICAL LATENCY LAW (~0.9s VLM RTT): Human instructions for timed visual cues often say 'don't press during "
+            "preparation/Get-Ready, press on GO/NOW' assuming a 150ms human reflex. Because our vision-to-key pipeline takes "
+            "~0.9s, pressing the instant a preparation/Get-Ready cue appears actually lands ~0.9s later right inside the GO/NOW "
+            "window (whereas waiting for GO/NOW arrives ~1.5s late!). NEVER write 'wait for NOW/GO/impact' or "
+            "'不要提前按键/等落地/等现在配音/动作发生瞬间' — ALWAYS write '看到准备/预备动作就立刻提前按键（不等待现在配音或落地瞬间），且不重复按同一事件'!\n"
             "Return STRICT JSON ONLY with exact keys:\n"
             '{"world_state": string, "active_subgoal": string, "constraints": [string], "correction": string, "task_completed": boolean}'
         )
@@ -377,9 +382,14 @@ class PostActionReflector:
                 "role": "system",
                 "content": (
                     "You are the asynchronous System-2 Strategic World-State Tracker for a real-time desktop AI agent. "
-                    "You run in parallel with a fast System-1 motor executor that never pauses. "
+                    "You run in parallel with a fast System-1 motor executor (~0.9s vision-to-action RTT) that never pauses. "
                     "Synthesize concise symbolic world state, active target/rule bindings, and high-level course corrections "
-                    "without inventing unverified pixel locations. Output ONLY one valid JSON object."
+                    "without inventing unverified pixel locations. "
+                    "IMPORTANT LATENCY RULE (~0.9s VLM RTT): For fast timed visual cues with a preparation/Get-Ready (`准备`) "
+                    "countdown bar or anticipation animation, NEVER write 'wait until impact / wait until NOW/GO / 等现在配音 / 等落地 / 动作发生瞬间' "
+                    "(that guarantees arriving +1.3s late!). Always write that System 1 must PHASE-LEAD: fire `press KEY` IMMEDIATELY "
+                    "when the preparation/anticipation cue first appears, with NO trailing `wait`, and avoid double-pressing the same event. "
+                    "Output ONLY one valid JSON object."
                 ),
             },
             {"role": "user", "content": user_content},

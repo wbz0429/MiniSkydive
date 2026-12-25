@@ -10,6 +10,7 @@ Supports two execution modes against the SAME deployed model & shared KV-cache p
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -279,8 +280,7 @@ class UnifiedDualModeLLM:
 
     async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
         await self._ensure_dedup_probe()
-        self.last_usage = {}
-        self.last_ttft_ms = None
+        call_ttft_ms: float | None = None
         t0 = time.perf_counter()
 
         force_keys: set[str] | None = None
@@ -299,8 +299,11 @@ class UnifiedDualModeLLM:
                         self._uploaded_img_keys.difference_update(missing)
                         force_keys = missing or set(self._uploaded_img_keys)
                         continue
-                    if resp.status_code in (502, 503, 504) and self._activate_fallback(f"HTTP {resp.status_code}"):
-                        force_keys = None
+                    if resp.status_code in (500, 502, 503, 504) and attempt < 2:
+                        if resp.status_code in (502, 503, 504) and self._activate_fallback(f"HTTP {resp.status_code}"):
+                            force_keys = None
+                            continue
+                        await asyncio.sleep(0.35 * (attempt + 1))
                         continue
                     if resp.status_code >= 400:
                         body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
@@ -327,8 +330,9 @@ class UnifiedDualModeLLM:
                         delta = choices[0].get("delta") or {}
                         content = delta.get("content")
                         if content:
-                            if self.last_ttft_ms is None:
-                                self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0
+                            if call_ttft_ms is None:
+                                call_ttft_ms = (time.perf_counter() - t0) * 1000.0
+                                self.last_ttft_ms = call_ttft_ms
                             yielded_any = True
                             yield content
                     break
@@ -374,10 +378,13 @@ class UnifiedDualModeLLM:
                 self._uploaded_img_keys.difference_update(missing)
                 force_keys = missing or set(self._uploaded_img_keys)
                 continue
-            if resp.status_code in (502, 503, 504) and not use_separate_ep and self._activate_fallback(f"HTTP {resp.status_code}"):
-                force_keys = None
-                ep_url = self._reflect_endpoint()
-                ep_headers = self._reflect_headers()
+            if resp.status_code in (500, 502, 503, 504) and attempt < 2:
+                if resp.status_code in (502, 503, 504) and not use_separate_ep and self._activate_fallback(f"HTTP {resp.status_code}"):
+                    force_keys = None
+                    ep_url = self._reflect_endpoint()
+                    ep_headers = self._reflect_headers()
+                    continue
+                await asyncio.sleep(0.4 * (attempt + 1))
                 continue
             if resp.status_code < 400 and not use_separate_ep:
                 self._uploaded_img_keys.update(newly_sent)
