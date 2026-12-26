@@ -55,9 +55,9 @@ class BrowserCUAConfig:
 
     arch: str = "baseline"  # "baseline" | "rua_dual_brain"
     s1_model: str = "deepseek-v4-flash"
-    s1_reasoning_effort: str = "none"
-    s2_model: str = "gpt-6.1-terra"
-    s2_reasoning_effort: str = "low"
+    s1_reasoning_effort: str = "low"
+    s2_model: str = "deepseek-v4-flash"
+    s2_reasoning_effort: str = "high"
     base_url: str = ""
     api_token: str = ""
     temperature: float = 0.1
