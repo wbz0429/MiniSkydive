@@ -46,8 +46,16 @@ class MaaSDemoAgentArgs(DemoAgentArgs):  # type: ignore[misc,valid-type]
             base_url=base_url,
             api_key=token,
             http_client=httpx.Client(timeout=180.0, trust_env=not _is_direct_ip_or_local(base_url)),
-            max_retries=5,
+            max_retries=6,
         )
+        # Prevent MaaS default max_tokens=4096 from truncating reasoning models before emitting action text
+        orig_create = agent.client.chat.completions.create
+
+        def _create_with_budget(*args: Any, **kwargs: Any) -> Any:
+            kwargs.setdefault("max_tokens", 12288)
+            return orig_create(*args, **kwargs)
+
+        agent.client.chat.completions.create = _create_with_budget  # type: ignore[method-assign]
         agent.model_name = self.maas_model  # query_model() reads self.client / self.model_name at call time
         return agent
 

@@ -172,15 +172,17 @@ def _run_one_task_worker(args_tuple: tuple[str, str, dict[str, Any], int, str, i
             "err_msg": str(rec.get("err_msg") or "")[:400] if rec.get("err_msg") else "",
             "attempts": attempt,
         }
-        # Retry ONLY if browser failed cold-boot before agent ever received Step 1 (`n_steps == 0`)
-        is_cold_boot_timeout = (
+        # Retry ONLY transient infra failures:
+        # 1) browser failed cold-boot before Step 1 (`n_steps == 0`), or
+        # 2) agisdk's Vercel `/finish` state-fetch endpoint timed out (`Validation endpoint not yet available`).
+        is_transient_infra_timeout = (
             last_record["n_steps"] == 0
             and last_record["err_msg"]
             and any(k in last_record["err_msg"] for k in ("Timeout", "ERR_CONNECTION", "ERR_PROXY", "TargetClosed"))
-        )
-        if not is_cold_boot_timeout:
+        ) or ("Validation endpoint not yet available" in last_record["err_msg"])
+        if not is_transient_infra_timeout:
             break
-        time.sleep(2.0)
+        time.sleep(3.0)
 
     last_record["wall_time"] = round(time.perf_counter() - t_start, 2)
 

@@ -85,9 +85,9 @@ class LLMConfigSpec:
     model: str
     reasoning_effort: str = "none"  # "none" | "low" | "medium" | "high"
     temperature: float = 0.1
-    max_tokens: int = 4096
+    max_tokens: int = 12288
     timeout_s: float = 90.0
-    max_retries: int = 5
+    max_retries: int = 6
 
 
 @dataclass
@@ -135,9 +135,9 @@ class BrowserCUAClient:
         temp = self.spec.temperature if temperature is None else temperature
         mtok = self.spec.max_tokens if max_tokens is None else max_tokens
 
-        # Ensure reasoning models always have ample budget for reasoning_content + output
-        if eff in ("low", "medium", "high") and mtok < 3072:
-            mtok = 4096
+        # Ensure reasoning models (especially DeepSeek v4.1) have ample budget for reasoning_content + JSON output
+        if eff in ("low", "medium", "high") and mtok < 8192:
+            mtok = 8192
 
         payload: dict[str, Any] = {
             "model": mdl,
@@ -200,7 +200,7 @@ class BrowserCUAClient:
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 if resp.status_code in (429, 500, 502, 503, 504):
                     last_err = RuntimeError(f"HTTP {resp.status_code}: {resp.text[:240]}")
-                    time.sleep(min(2.0 * (attempt + 1), 6.0))
+                    time.sleep(min(2.5 * (attempt + 1), 10.0))
                     continue
                 if resp.status_code == 400:
                     body_snippet = resp.text[:320]

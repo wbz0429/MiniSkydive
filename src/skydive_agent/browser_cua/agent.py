@@ -69,7 +69,7 @@ class BrowserCUAConfig:
     base_url: str = ""
     api_token: str = ""
     temperature: float = 0.1
-    max_tokens: int = 4096
+    max_tokens: int = 12288
     timeout_s: float = 90.0
 
     # Observation / Grounding flags
@@ -627,7 +627,7 @@ Return STRICT JSON ONLY:
             resp = self._s2.complete(
                 [{"role": "system", "content": sys_prompt}, {"role": "user", "content": parts}],
                 json_mode=True,
-                max_tokens=700,
+                max_tokens=8192,
             )
             self.total_prompt_tokens += resp.prompt_tokens
             self.total_completion_tokens += resp.completion_tokens

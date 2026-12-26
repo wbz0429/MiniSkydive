@@ -222,7 +222,7 @@ def judge_trace(
             model=judge_model,
             reasoning_effort=judge_effort,
             temperature=0.0,
-            max_tokens=4096,
+            max_tokens=8192,
             timeout_s=180.0,
             max_retries=4,
         )

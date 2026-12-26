@@ -82,7 +82,15 @@ async def run_one(task: dict[str, Any], sem: asyncio.Semaphore, opts: dict[str, 
         rec: dict[str, Any] = {"task_id": task["task_id"], "category": task["category"], "score": None}
         t0 = time.perf_counter()
         browser = Browser(headless=True, proxy=ProxySettings(server=opts["proxy"]) if opts["proxy"] else None)
-        llm = ChatOpenAI(model=opts["model"], base_url=base_url, api_key=token, timeout=120)
+        llm = ChatOpenAI(
+            model=opts["model"],
+            base_url=base_url,
+            api_key=token,
+            max_completion_tokens=16384,
+            frequency_penalty=None,
+            timeout=180,
+            max_retries=5,
+        )
         agent = Agent(task=task["confirmed_task"], llm=llm, browser=browser, use_judge=False, use_vision=True)
         try:
             try:
