@@ -65,16 +65,20 @@ SITE_LABELS = {
     "zilloft": "Zilloft (Zillow)",
 }
 
+# Exact live verified REAL Bench v2 leaderboard pulled from https://www.realevals.xyz/api/getVerifiedModelData
+# Computed apples-to-apples on the exact same 111 live v2 tasks (excluding upstream HTTP 404 v2.zilloft).
 PUBLISHED_LEADERBOARD = [
-    {"name": "OpenAI CUA (zero-shot)", "score": 7.1, "kind": "ref"},
-    {"name": "Stagehand", "score": 19.0, "kind": "ref"},
-    {"name": "DeepSeek-V3", "score": 19.6, "kind": "ref"},
-    {"name": "Browser-Use", "score": 31.0, "kind": "ref"},
-    {"name": "OpenAI o3", "score": 34.8, "kind": "ref"},
-    {"name": "Gemini-2.5-Pro", "score": 38.4, "kind": "ref"},
-    {"name": "Claude-3.7-Sonnet-Thinking (Paper Model SOTA)", "score": 41.1, "kind": "ref"},
-    {"name": "AGI Agent-0 (Paper Framework SOTA)", "score": 45.0, "kind": "ref"},
-    {"name": "2025/26 Specialized Frontier Harnesses", "score": 65.0, "kind": "ref"},
+    {"name": "meta-llama/llama-4-maverick (realevals v2)", "score": 14.4, "kind": "ref"},
+    {"name": "openai/gpt-5-nano (realevals v2)", "score": 18.0, "kind": "ref"},
+    {"name": "deepseek/deepseek-v3.2-exp (realevals v2)", "score": 24.3, "kind": "ref"},
+    {"name": "x-ai/grok-4-fast (realevals v2)", "score": 37.8, "kind": "ref"},
+    {"name": "openai/gpt-5 (realevals v2)", "score": 46.8, "kind": "ref"},
+    {"name": "anthropic/claude-sonnet-4 (realevals v2)", "score": 48.6, "kind": "ref"},
+    {"name": "google/gemini-2.5-pro (realevals v2)", "score": 50.5, "kind": "ref"},
+    {"name": "anthropic/claude-sonnet-4.5 (realevals v2)", "score": 56.8, "kind": "ref"},
+    {"name": "google/gemini-2.5-flash (realevals v2)", "score": 58.6, "kind": "ref"},
+    {"name": "amazon/nova-act-v1.0 (realevals v2 #2)", "score": 73.9, "kind": "ref"},
+    {"name": "anthropic-computer_use (realevals v2 #1)", "score": 75.7, "kind": "ref"},
 ]
 
 
