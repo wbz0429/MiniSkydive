@@ -100,3 +100,31 @@ def test_summarize_counts_unscored_separately() -> None:
     assert s["passed"] == 1 and s["scored"] == 2 and s["judge_errors"] == 1
     assert json.dumps(s)  # serializable
     assert s["per_category"]["OM2W2"]["unscored"] == 1
+
+
+def test_bcode_control_config_and_event_formatter() -> None:
+    bcode_path = REPO_ROOT / "autoresearch_bu" / "control_bcode.py"
+    spec = importlib.util.spec_from_file_location("control_bcode_under_test", bcode_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    sys.modules["control_bcode_under_test"] = mod
+    spec.loader.exec_module(mod)
+
+    cfg = mod.build_bcode_opencode_config(
+        base_url="http://221.0.79.251:8088/v1",
+        api_token="tok",
+        model_id="deepseek-v4-1-flash-1214",
+    )
+    assert cfg["experimental"]["fetch_use"] is False
+    m = cfg["provider"]["maas"]["models"]["deepseek-v4-1-flash-1214"]
+    assert m["attachment"] is True and "image" in m["modalities"]["input"]
+    assert m["limit"]["output"] == 16384
+
+    ev_tool = {
+        "type": "tool_use",
+        "part": {"tool": "browser_execute", "state": {"input": {"code": "await session.connect()"}}},
+    }
+    assert mod.format_bcode_event(ev_tool) == "browser_execute: await session.connect()"
+    ev_txt = {"type": "text", "part": {"text": "Final answer: 42"}}
+    assert mod.format_bcode_event(ev_txt) == "text: Final answer: 42"
+
