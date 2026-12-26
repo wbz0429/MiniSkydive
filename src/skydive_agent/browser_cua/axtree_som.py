@@ -303,6 +303,9 @@ def format_compact_axtree(
 
         if in_viewport:
             kept_visible.append(formatted)
+        elif role in ("option", "menuitem", "menuitemradio", "menuitemcheckbox") and rest.strip():
+            # Playwright click(bid) auto-scrolls inner dropdown/listbox menus, so keep menu options directly clickable!
+            kept_visible.append(f"{compact_indent}[{bid}] {role}{clean_rest} [in-menu]")
         elif not visible_only_interactive:
             # Keep off-screen interactive controls, headings, and stateful inputs in a compact tail section
             if is_interactive or has_state or role in ("heading", "dialog", "alertdialog", "option"):
@@ -451,20 +454,29 @@ def render_som_screenshot(
         x1 = max(x0 + 1, min(width_img - 1, int(round(x + w))))
         y1 = max(y0 + 1, min(height_img - 1, int(round(y + h))))
 
-        draw.rectangle((x0, y0, x1, y1), outline=color, width=2)
+        is_small_icon = (w <= 44 and h <= 44)
+        draw.rectangle((x0, y0, x1, y1), outline=color, width=1 if is_small_icon else 2)
 
         label = bid
         tb = font.getbbox(label)
         tw = (tb[2] - tb[0]) + 6
         th = (tb[3] - tb[1]) + 4
 
-        # Try top-left, then top-right, then bottom-left to reduce label overlap
-        anchors = [
-            (x0, max(0, y0 - th + 2)),
-            (max(0, x1 - tw), max(0, y0 - th + 2)),
-            (x0, min(height_img - th, y1 - 2)),
-            (x0, y0),
-        ]
+        # For small icon buttons (e.g. Gmail toolbar icons), NEVER cover the icon interior!
+        if is_small_icon:
+            anchors = [
+                (x0, max(0, y0 - th - 1)),
+                (x0, min(height_img - th, y1 + 1)),
+                (min(width_img - tw, x1 + 1), y0),
+                (max(0, x0 - tw - 1), y0),
+            ]
+        else:
+            anchors = [
+                (x0, max(0, y0 - th + 2)),
+                (max(0, x1 - tw), max(0, y0 - th + 2)),
+                (x0, min(height_img - th, y1 - 2)),
+                (x0, y0),
+            ]
         chosen = anchors[0]
         for ax, ay in anchors:
             ax = max(0, min(width_img - tw, ax))

@@ -21,6 +21,12 @@ import time
 from collections import defaultdict
 from typing import Any
 
+# Standardize browser timezone to UTC (matching Linux cloud CI / official REAL Bench servers)
+# so JS Date.toISOString() never shifts calendar dates backwards in UTC+N host timezones.
+os.environ.setdefault("TZ", "UTC")
+if hasattr(time, "tzset"):
+    time.tzset()
+
 # Ensure repo `src/` is importable when invoked via `.venv-real/bin/python`
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
@@ -244,17 +250,18 @@ def main() -> int:
     parser.add_argument("--element-index", action="store_true")
     parser.add_argument("--center-coords", action="store_true")
     parser.add_argument("--extended-actions", action="store_true")
+    parser.add_argument("--multiaction", action="store_true")
     parser.add_argument("--structured-memory", action="store_true")
     parser.add_argument("--stagnation-recovery", action="store_true")
     parser.add_argument("--s2-verifier", action="store_true")
     parser.add_argument("--s2-initial-plan", action="store_true")
-    parser.add_argument("--preset", default="", choices=["", "baseline", "rua_full"], help="Shorthand preset flags")
+    parser.add_argument("--preset", default="", choices=["", "baseline", "rua_full", "rua_v3"], help="Shorthand preset flags")
     parser.add_argument("--append-tsv", action="store_true")
     parser.add_argument("--status", default="CANDIDATE")
     parser.add_argument("--notes", default="")
     args = parser.parse_args()
 
-    if args.preset == "rua_full":
+    if args.preset in ("rua_full", "rua_v3"):
         args.arch = "rua_dual_brain"
         args.compact_axtree = True
         args.som = True
@@ -264,6 +271,8 @@ def main() -> int:
         args.structured_memory = True
         args.stagnation_recovery = True
         args.s2_verifier = True
+        if args.preset == "rua_v3":
+            args.multiaction = True
 
     version, tasks = resolve_task_list(args.split)
 
@@ -286,6 +295,8 @@ def main() -> int:
         use_element_index=args.element_index,
         include_center_coords=args.center_coords,
         use_extended_actions=args.extended_actions,
+        use_multiaction=args.multiaction,
+        max_steps=args.max_steps,
         use_structured_memory=args.structured_memory,
         use_stagnation_recovery=args.stagnation_recovery,
         use_s2_verifier=args.s2_verifier,

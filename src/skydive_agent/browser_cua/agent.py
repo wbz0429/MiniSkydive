@@ -77,6 +77,8 @@ class BrowserCUAConfig:
 
     # Action space & RUA Dual-Brain flags
     use_extended_actions: bool = False
+    use_multiaction: bool = False
+    max_steps: int = 25
     use_structured_memory: bool = False
     use_stagnation_recovery: bool = False
     stagnation_threshold: int = 2
@@ -353,9 +355,14 @@ class MiniSkydiveBrowserCUAAgent:
    - After typing into an autocomplete input with `fill`, check if a suggestion list appeared and CLICK the matching suggestion or press `Enter`.
    - On booking/search sites (restaurants, hotels, flights, rentals, calendar), ALWAYS adjust the Date, Time, Party/Guest breakdown (Adults vs Children vs Infants), and Filters BEFORE concluding slots/items are unavailable, and ALWAYS verify the rendered date/time/guest/filter summary matches the goal before clicking Search or Confirm!
    - NEVER give up with `report_infeasible` unless you have genuinely checked all relevant search filters, time/date pickers, and pagination.
-4. For scrolling and overlays: if an item, button, or section is not visible, use `scroll(0, 550)` (or `scroll(0, -550)`). If a target button near the bottom/corner is partially covered by a floating chat bar or popup, SCROLL (`scroll(0, 300)`) so the target moves into the clear center of the viewport rather than clicking through the overlay.
+4. For scrolling, overlays, and inner dropdowns:
+   - If an option inside an open dropdown/listbox appears in the AX-tree with `[in-menu]`, you can `click(bid)` it DIRECTLY (Playwright auto-scrolls the inner menu!) instead of wasting steps scrolling the dropdown.
+   - If a target button near the bottom/corner is partially covered by a floating chat bar or popup, `scroll(0, 300)` so the target moves into the clear center of the viewport.
+   - Visually inspect unlabeled icon buttons (trash can = Delete, envelope = Mark read/unread, checkbox = Select, magnifying glass = Search) in the screenshot instead of wasting many steps hovering each icon one by one.
 5. Maintain accurate persistent `memory`: record all verified facts, names, visited items (so you never reopen the same listing twice), prices, dates, IDs, and completed vs remaining sub-steps.
-6. NEVER guess or substitute a wrong person, wrong item, wrong date range, or wrong filter! If an exact match (e.g. a contact name, email, product, or restaurant) is not visible, use Search, Scroll, or check other tabs/folders rather than picking a similar-looking name.
+6. Multi-surface discovery & date filtering:
+   - NEVER guess or substitute a wrong person, item, date range, or filter! If a person/message/item is not in the default list after 1 search/scroll, check other surfaces immediately (Notifications, Sent/All Mail/Trash, Talent/Proposals, next page `>` pagination).
+   - When filtering/deleting items by date (e.g. "older than 2 months"), if a search operator does not filter as expected, simply inspect the visible date column in the list (usually sorted newest-to-oldest), paginate/scroll to the cutoff date, and directly select & act on the matching rows!
 7. If a `click(bid)` failed, toggled back and forth, or had no visible effect, IMMEDIATELY switch strategy: inspect modals/dropdowns at the bottom of the AX-tree, use `mouse_click(x, y)` on its `@(x,y)` center coordinate, press `Enter`/`Escape`, or choose a different UI control.
 
 {action_docs}
@@ -365,9 +372,15 @@ Return a single JSON object with keys:
 - "thought": concise analysis of current page state vs goal requirements (1-3 sentences)
 - "memory": updated persistent scratchpad of verified facts & completed/remaining sub-steps (keep concise, <= 600 chars)
 - "next_goal": immediate purpose of this action (<= 100 chars)
-- "action": exactly ONE valid BrowserGym action string (e.g. "click('42')" or "fill('18', 'neck pillow')")"""
+- "action": {"1 to 3 newline-separated valid BrowserGym actions (ONLY batch deterministic steps on ALREADY-VISIBLE controls, e.g. fill + click Submit, fill + press Enter, or clicking '+' twice; NEVER batch across page loads, unopened modals, or send_msg_to_user!)" if self.cfg.use_multiaction else "exactly ONE valid BrowserGym action string (e.g. \"click('42')\" or \"fill('18', 'neck pillow')\")"}"""
 
         advisory_blocks: list[str] = []
+        remaining_steps = max(0, self.cfg.max_steps - self.step_count)
+        if remaining_steps <= 6:
+            advisory_blocks.append(
+                f"# STEP BUDGET ALERT: Step {self.step_count}/{self.cfg.max_steps} (ONLY {remaining_steps} steps left!)\n"
+                "Prioritize completing the primary goal/Submit/Confirm button DECISIVELY now. Avoid redundant checks, backtracking, or low-value hovers."
+            )
         if self.strategic_plan:
             advisory_blocks.append(f"# System-2 Strategic Plan\n{self.strategic_plan}")
         if self.working_memory:
@@ -392,7 +405,7 @@ Return a single JSON object with keys:
         advisory_text = ("\n\n" + "\n\n".join(advisory_blocks)) if advisory_blocks else ""
         user_text = (
             f"# Goal\n{goal}\n\n"
-            f"# Browser State (Step {self.step_count})\n{telemetry_header}"
+            f"# Browser State (Step {self.step_count}/{self.cfg.max_steps})\n{telemetry_header}"
             f"{advisory_text}\n\n"
             f"# Action History\n{self._format_history()}\n\n"
             f"# Page Elements & Accessibility Tree\n{ax_str}\n\n"
@@ -587,7 +600,10 @@ Return STRICT JSON ONLY:
         self.total_prompt_tokens += resp.prompt_tokens
         self.total_completion_tokens += resp.completion_tokens
 
-        turn: ParsedAgentTurn = parse_agent_response(resp.content)
+        turn: ParsedAgentTurn = parse_agent_response(
+            resp.content,
+            allow_multiaction=(self.cfg.arch == "rua_dual_brain" and self.cfg.use_multiaction),
+        )
         if turn.memory:
             self.working_memory = turn.memory[:1000]
 

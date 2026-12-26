@@ -28,7 +28,7 @@ class REALMiniSkydiveAgent(Agent):
         self.action_set = HighLevelActionSet(
             subsets=subsets,
             strict=False,
-            multiaction=False,
+            multiaction=agent_cfg.use_multiaction,
             demo_mode="off",
         )
         self.engine = MiniSkydiveBrowserCUAAgent(agent_cfg)

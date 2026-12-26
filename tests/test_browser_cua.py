@@ -60,6 +60,14 @@ def test_action_sanitizer_and_parser() -> None:
     assert turn2.parse_mode == "codeblock"
     assert turn2.action == "click('88')"
 
+    # Multi-action parsing + terminal safety separation
+    multi = sanitize_browsergym_action("fill(12, 'laptop')\npress(12, 'Enter')", allow_multiaction=True)
+    assert multi == "fill('12', 'laptop')\npress('12', 'Enter')"
+    safe_multi = sanitize_browsergym_action(
+        "click(55)\nsend_msg_to_user('Done!')", allow_multiaction=True
+    )
+    assert safe_multi == "click('55')"
+
 
 def test_compact_axtree_and_som_overlay() -> None:
     raw_ax = "\n".join(
