@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -60,8 +61,8 @@ class BrowserCUAConfig:
     base_url: str = ""
     api_token: str = ""
     temperature: float = 0.1
-    max_tokens: int = 1200
-    timeout_s: float = 75.0
+    max_tokens: int = 4096
+    timeout_s: float = 90.0
 
     # Observation / Grounding flags
     use_screenshot: bool = True
@@ -168,6 +169,7 @@ class MiniSkydiveBrowserCUAAgent:
         self.strategic_plan: str = ""
         self.last_fingerprint: str = ""
         self.stagnation_streak: int = 0
+        self.loop_reason: str = ""
         self.verifier_rejections: int = 0
         self.last_verifier_feedback: str = ""
         self.total_prompt_tokens: int = 0
@@ -175,6 +177,28 @@ class MiniSkydiveBrowserCUAAgent:
         self.s2_calls: int = 0
         self.task_id: str = ""
         self.goal_text: str = ""
+
+    @staticmethod
+    def _extract_target_bid(action: str) -> str | None:
+        m = re.match(r"^[a-z_]+\(\s*['\"]([a-zA-Z0-9_-]+)['\"]", (action or "").strip())
+        return m.group(1) if m else None
+
+    def _detect_action_loop(self) -> str:
+        """Detect period-1 repeats, period-2 oscillations, go_back() ping-pong, or same-bid thrashing."""
+        actions = [t.action for t in self.traces]
+        if len(actions) >= 2 and actions[-1] == actions[-2] and not actions[-1].startswith("scroll("):
+            return f"Repeated identical action `{actions[-1]}` twice in a row."
+        if len(actions) >= 4 and actions[-1] == actions[-3] and actions[-2] == actions[-4]:
+            return f"Oscillating period-2 loop between `{actions[-2]}` and `{actions[-1]}`."
+        # Catch click -> go_back -> click -> go_back loops even when DOM bids regenerate on navigation
+        recent_6 = actions[-6:]
+        if actions and actions[-1].startswith("go_back(") and sum(1 for a in recent_6 if a.startswith("go_back(")) >= 2:
+            return "Repeated `go_back()` ping-pong loop (2+ back navigations in last 6 steps). Use filters, search, or track visited items by name instead of reopening the same listing."
+        if len(actions) >= 4:
+            recent_bids = [self._extract_target_bid(a) for a in actions[-4:]]
+            if recent_bids[-1] and recent_bids.count(recent_bids[-1]) >= 3:
+                return f"Targeted the same element bid `[{recent_bids[-1]}]` {recent_bids.count(recent_bids[-1])} times in the last 4 steps without making progress."
+        return ""
 
     def close(self) -> None:
         self._save_trace_if_configured()
@@ -325,10 +349,14 @@ class MiniSkydiveBrowserCUAAgent:
 # Critical Web Execution Rules
 1. Satisfy EVERY single constraint in the user's goal (exact item/variant/quantity, dates, times, recipients, price limits, filters, sorting, form fields, and final confirmation).
 2. NEVER stop halfway! For transactional tasks (ordering, booking, sending email/message, creating calendar events, posting jobs, submitting forms, cancelling/modifying orders), you MUST complete the final submit/confirm/place-order/send button AND verify the confirmation state on screen before calling `send_msg_to_user(...)`.
-3. For dropdowns/autocomplete inputs (locations, restaurants, dates, recipients): after typing into an input with `fill`, check if a suggestion list appeared and CLICK the matching suggestion or press `Enter` — do not assume raw text was committed.
-4. For scrolling: if an item, button, or section is not visible in the current viewport, use `scroll(0, 550)` (or `scroll(0, -550)` to go back up) rather than guessing hidden bids.
-5. Maintain accurate persistent `memory`: record all verified facts, names, prices, dates, IDs, and completed vs remaining sub-steps so nothing is forgotten across pages.
-6. If a `click(bid)` failed or had no visual effect, try an alternative path: click its parent/inner element, use `mouse_click(x, y)` on its `@(x,y)` center coordinate, press `Escape` to dismiss an overlay, or scroll it into view.
+3. For dropdowns, autocomplete inputs, and date/time pickers (locations, restaurants, dates, times, recipients):
+   - After typing into an autocomplete input with `fill`, check if a suggestion list appeared and CLICK the matching suggestion or press `Enter`.
+   - On booking/search sites (restaurants, hotels, flights, rentals, calendar), ALWAYS adjust the Date, Time, Party/Guest breakdown (Adults vs Children vs Infants), and Filters BEFORE concluding slots/items are unavailable, and ALWAYS verify the rendered date/time/guest/filter summary matches the goal before clicking Search or Confirm!
+   - NEVER give up with `report_infeasible` unless you have genuinely checked all relevant search filters, time/date pickers, and pagination.
+4. For scrolling and overlays: if an item, button, or section is not visible, use `scroll(0, 550)` (or `scroll(0, -550)`). If a target button near the bottom/corner is partially covered by a floating chat bar or popup, SCROLL (`scroll(0, 300)`) so the target moves into the clear center of the viewport rather than clicking through the overlay.
+5. Maintain accurate persistent `memory`: record all verified facts, names, visited items (so you never reopen the same listing twice), prices, dates, IDs, and completed vs remaining sub-steps.
+6. NEVER guess or substitute a wrong person, wrong item, wrong date range, or wrong filter! If an exact match (e.g. a contact name, email, product, or restaurant) is not visible, use Search, Scroll, or check other tabs/folders rather than picking a similar-looking name.
+7. If a `click(bid)` failed, toggled back and forth, or had no visible effect, IMMEDIATELY switch strategy: inspect modals/dropdowns at the bottom of the AX-tree, use `mouse_click(x, y)` on its `@(x,y)` center coordinate, press `Enter`/`Escape`, or choose a different UI control.
 
 {action_docs}
 
@@ -347,11 +375,14 @@ Return a single JSON object with keys:
         if last_error:
             advisory_blocks.append(f"# Last Action Error (MUST FIX)\n{last_error}")
         if is_stagnant:
+            loop_detail = f" Trigger: {self.loop_reason}" if self.loop_reason else ""
             advisory_blocks.append(
-                f"# STAGNATION ALERT ({self.stagnation_streak} consecutive steps with NO page change!)\n"
-                "Your previous action had ZERO effect on the page. DO NOT repeat the same action/bid! "
-                "Instead: try clicking the element's @(x,y) coordinate via mouse_click(x, y), scroll to reveal the control, "
-                "press keyboard_press('Enter') or keyboard_press('Escape'), or choose a different UI control."
+                f"# STAGNATION / LOOP-BREAKER ALERT (streak={self.stagnation_streak}).{loop_detail}\n"
+                "Your previous action(s) are NOT advancing toward the goal. STRICTLY FORBIDDEN to repeat the same action or oscillate on the same bid!\n"
+                "Choose a genuinely different strategy right now:\n"
+                "- Check if a modal/popover/dropdown is ALREADY open in the screenshot or bottom of the AX-tree.\n"
+                "- For autocomplete/search inputs: click a visible suggestion item or press `keyboard_press('Enter')` instead of re-typing/clearing.\n"
+                "- Try `mouse_click(x, y)` using the control's `@(x,y)` coordinate, `scroll(0, 500)`, `keyboard_press('Escape')`, or navigate via a different menu/search path."
             )
         if verifier_feedback:
             advisory_blocks.append(
@@ -429,8 +460,9 @@ The fast agent wants to FINISH the task by executing:
 
 Audit EVERY SINGLE requirement of the User Goal against the actual current page screenshot, Accessibility Tree, and Action History:
 1. For transactional goals (ordering, booking, messaging, emailing, scheduling, updating profile/settings, posting/applying, cancelling): did the agent ACTUALLY click the final Submit/Confirm/Send/Place Order/Save button AND does the current page show confirmation/saved state (NOT still on cart, checkout form, draft modal, or review screen)?
-2. Are ALL explicit constraints satisfied (exact item/restaurant/recipient/date/time/quantity/filter/address/price limit)?
-3. For question-answering / info-extraction goals: does the proposed `send_msg_to_user` text accurately and completely answer the question based on verified on-screen facts?
+2. Are ALL explicit constraints strictly verified on screen (exact item/restaurant/recipient name — never a similarly named substitute!, exact check-in AND check-out dates, exact time, exact guest breakdown such as adults vs children, exact quantity/bedrooms/rating/price limit)?
+3. If the proposed action is `report_infeasible(...)`: REJECT IT unless the agent has truly exhausted search/filter/date/time pickers and scrolling — most tasks ARE feasible once the right time/date/filter dropdown is set!
+4. For search/filter/question-answering goals: verify the rendered filter chips/URL/page state actually match EVERY requirement before approving `send_msg_to_user(...)`.
 
 {action_docs}
 
@@ -495,26 +527,32 @@ Return STRICT JSON ONLY:
 
         ax_str, img_url, telemetry_header, fingerprint = self._prepare_observation(obs)
 
-        # Update stagnation tracker
+        # Update stagnation & period-1/2 action-loop tracker
         if self.step_count > 1 and fingerprint == self.last_fingerprint:
             self.stagnation_streak += 1
         else:
             self.stagnation_streak = 0
         self.last_fingerprint = fingerprint
+        self.loop_reason = self._detect_action_loop() if self.cfg.use_stagnation_recovery else ""
 
         # Optional Step-1 S2 Strategic Plan
         if self.cfg.arch == "rua_dual_brain" and self.cfg.use_s2_initial_plan and self.step_count == 1:
             self.strategic_plan = self._run_s2_initial_plan(self.goal_text, telemetry_header, ax_str, img_url)
 
         is_stagnant = self.cfg.use_stagnation_recovery and (
-            self.stagnation_streak >= self.cfg.stagnation_threshold or bool(last_error)
+            self.stagnation_streak >= self.cfg.stagnation_threshold
+            or bool(self.loop_reason)
+            or bool(last_error)
         )
 
-        # Choose Brain: S2 takes over on stagnation recovery if distinct S2 is configured
+        # Choose Brain: S2 takes over on stagnation or period-1/2 action loops
         use_s2_for_step = (
             self.cfg.arch == "rua_dual_brain"
             and self.cfg.use_stagnation_recovery
-            and self.stagnation_streak >= self.cfg.stagnation_threshold
+            and (
+                self.stagnation_streak >= self.cfg.stagnation_threshold
+                or bool(self.loop_reason)
+            )
         )
         active_client = self._s2 if use_s2_for_step else self._s1
         brain_label = "S2_recover" if use_s2_for_step else "S1"
@@ -537,7 +575,15 @@ Return STRICT JSON ONLY:
             self.last_verifier_feedback = ""
             json_mode = self.cfg.use_structured_memory
 
-        resp = active_client.complete(messages, json_mode=json_mode)
+        try:
+            resp = active_client.complete(messages, json_mode=json_mode)
+        except Exception:
+            if active_client is not self._s1:
+                # Graceful fallback to S1 if S2 hits a transient provider error
+                brain_label = "S1_fallback"
+                resp = self._s1.complete(messages, json_mode=json_mode)
+            else:
+                raise
         self.total_prompt_tokens += resp.prompt_tokens
         self.total_completion_tokens += resp.completion_tokens
 
@@ -548,11 +594,12 @@ Return STRICT JSON ONLY:
         action = turn.action
         s2_verdict = ""
 
-        # System-2 Pre-Completion Strict Verifier Gate
+        # System-2 Pre-Completion Strict Verifier Gate (gates BOTH send_msg_to_user and report_infeasible)
+        is_terminal_action = action.startswith("send_msg_to_user(") or action.startswith("report_infeasible(")
         if (
             self.cfg.arch == "rua_dual_brain"
             and self.cfg.use_s2_verifier
-            and action.startswith("send_msg_to_user(")
+            and is_terminal_action
             and self.verifier_rejections < self.cfg.max_verifier_rejections
         ):
             approved, feedback, override_action = self._run_s2_pre_finish_verifier(
@@ -567,13 +614,19 @@ Return STRICT JSON ONLY:
                 self.last_verifier_feedback = feedback
                 s2_verdict = f"REJECTED: {feedback[:160]}"
                 brain_label = "S2_verify_reject"
-                if override_action and not override_action.startswith("send_msg_to_user("):
+                if override_action and not (
+                    override_action.startswith("send_msg_to_user(")
+                    or override_action.startswith("report_infeasible(")
+                ):
                     action = override_action
                 else:
                     action = "noop(300)"
             else:
                 s2_verdict = f"APPROVED: {feedback[:120]}"
-                if override_action and override_action.startswith("send_msg_to_user("):
+                if override_action and (
+                    override_action.startswith("send_msg_to_user(")
+                    or override_action.startswith("report_infeasible(")
+                ):
                     action = override_action
 
         trace = StepTrace(

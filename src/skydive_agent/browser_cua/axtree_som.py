@@ -317,12 +317,12 @@ def format_compact_axtree(
 
     visible_text = "\n".join(kept_visible)
     if len(visible_text) > max_chars:
-        # Preserve top + bottom slices if still huge, prioritizing interactive lines
-        budget_head = int(max_chars * 0.80)
-        budget_tail = max_chars - budget_head - 80
+        # Preserve BOTH top navigation/context AND bottom React portals/modals/dropdowns!
+        budget_head = int(max_chars * 0.55)
+        budget_tail = max_chars - budget_head - 90
         visible_text = (
             visible_text[:budget_head]
-            + "\n... [AX-tree truncated; scroll or search to see more] ...\n"
+            + "\n... [middle AX-tree omitted; header & bottom overlays/modals preserved] ...\n"
             + (visible_text[-budget_tail:] if budget_tail > 0 else "")
         )
         return visible_text

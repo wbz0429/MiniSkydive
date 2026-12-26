@@ -85,9 +85,9 @@ class LLMConfigSpec:
     model: str
     reasoning_effort: str = "none"  # "none" | "low" | "medium" | "high"
     temperature: float = 0.1
-    max_tokens: int = 1200
-    timeout_s: float = 60.0
-    max_retries: int = 3
+    max_tokens: int = 4096
+    timeout_s: float = 90.0
+    max_retries: int = 5
 
 
 @dataclass
@@ -135,20 +135,29 @@ class BrowserCUAClient:
         temp = self.spec.temperature if temperature is None else temperature
         mtok = self.spec.max_tokens if max_tokens is None else max_tokens
 
+        # Ensure reasoning models always have ample budget for reasoning_content + output
+        if eff in ("low", "medium", "high") and mtok < 3072:
+            mtok = 4096
+
         payload: dict[str, Any] = {
             "model": mdl,
             "messages": messages,
             "max_tokens": mtok,
-            "temperature": temp,
         }
-        if json_mode:
+        # OpenAI-family reasoning models reject or misbehave with explicit temperature / json_object under reasoning
+        is_oai = _is_openai_like_model(mdl)
+        if not (is_oai and eff in ("low", "medium", "high")):
+            payload["temperature"] = temp
+            if json_mode:
+                payload["response_format"] = {"type": "json_object"}
+        elif json_mode and not is_oai:
             payload["response_format"] = {"type": "json_object"}
 
         if eff in ("none", "low", "medium", "high"):
             payload["reasoning_effort"] = eff
 
         # Only attach vLLM-style chat_template_kwargs for non-OpenAI-family models
-        if not _is_openai_like_model(mdl):
+        if not is_oai:
             if eff == "none":
                 payload["chat_template_kwargs"] = {"enable_thinking": False}
             else:
@@ -193,15 +202,26 @@ class BrowserCUAClient:
                     last_err = RuntimeError(f"HTTP {resp.status_code}: {resp.text[:240]}")
                     time.sleep(min(2.0 * (attempt + 1), 6.0))
                     continue
-                if resp.status_code == 400 and "chat_template_kwargs" in payload:
-                    # Fallback if backend rejects vLLM kwargs
-                    payload.pop("chat_template_kwargs", None)
-                    last_err = RuntimeError(f"HTTP 400: {resp.text[:240]}")
-                    continue
-                if resp.status_code == 400 and json_mode and "response_format" in payload:
-                    payload.pop("response_format", None)
-                    last_err = RuntimeError(f"HTTP 400: {resp.text[:240]}")
-                    continue
+                if resp.status_code == 400:
+                    body_snippet = resp.text[:320]
+                    print(f"[BrowserCUAClient HTTP 400] model={payload.get('model')} body={body_snippet}", flush=True)
+                    if "chat_template_kwargs" in payload:
+                        payload.pop("chat_template_kwargs", None)
+                        last_err = RuntimeError(f"HTTP 400: {body_snippet}")
+                        continue
+                    if "response_format" in payload:
+                        payload.pop("response_format", None)
+                        last_err = RuntimeError(f"HTTP 400: {body_snippet}")
+                        continue
+                    if "reasoning_effort" in payload:
+                        payload.pop("reasoning_effort", None)
+                        last_err = RuntimeError(f"HTTP 400: {body_snippet}")
+                        continue
+                    if "temperature" in payload:
+                        payload.pop("temperature", None)
+                        last_err = RuntimeError(f"HTTP 400: {body_snippet}")
+                        continue
+                    raise RuntimeError(f"HTTP 400 ({payload.get('model')}): {body_snippet}")
                 resp.raise_for_status()
                 data = resp.json()
                 choice = (data.get("choices") or [{}])[0]
@@ -212,9 +232,13 @@ class BrowserCUAClient:
                         str(p.get("text", "")) for p in content if isinstance(p, dict) and p.get("type") == "text"
                     )
                 reasoning = msg.get("reasoning_content") or ""
+                text_out = str(content).strip()
+                if not text_out and reasoning:
+                    # Fallback if gateway placed JSON inside reasoning_content under length truncation
+                    text_out = str(reasoning).strip()
                 usage = data.get("usage") or {}
                 return LLMResponse(
-                    content=str(content).strip(),
+                    content=text_out,
                     reasoning_content=str(reasoning).strip(),
                     elapsed_ms=elapsed_ms,
                     prompt_tokens=int(usage.get("prompt_tokens", 0) or 0),

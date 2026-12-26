@@ -117,8 +117,9 @@ def test_llm_bridge_proxy_bypass_and_payload_dialect() -> None:
     try:
         p = client.build_payload([{"role": "user", "content": "hi"}], json_mode=True)
         assert p["reasoning_effort"] == "low"
+        assert p["max_tokens"] >= 4096
         assert "chat_template_kwargs" not in p
-        assert p["response_format"] == {"type": "json_object"}
+        assert "temperature" not in p
     finally:
         client.close()
 
@@ -249,3 +250,122 @@ def test_rua_dual_brain_stagnation_escalates_to_s2() -> None:
     assert i3["brain"] == "S2_recover"
     assert a3 == "mouse_click(250, 58)"
     assert agent.s2_calls == 1
+
+
+def test_rua_dual_brain_period2_oscillation_loop_escalates_to_s2() -> None:
+    s1 = _FakeLLMClient(
+        [
+            json.dumps({"thought": "s1", "memory": "m", "next_goal": "type", "action": "fill('84', 'Golden Gates')"}),
+            json.dumps({"thought": "s2", "memory": "m", "next_goal": "clr", "action": "clear('84')"}),
+            json.dumps({"thought": "s3", "memory": "m", "next_goal": "type", "action": "fill('84', 'Golden Gates')"}),
+            json.dumps({"thought": "s4", "memory": "m", "next_goal": "clr", "action": "clear('84')"}),
+        ]
+    )
+    s2 = _FakeLLMClient(
+        [
+            json.dumps(
+                {
+                    "thought": "Detected fill/clear oscillation; press Enter or pick suggestion.",
+                    "memory": "m",
+                    "next_goal": "Pick suggestion",
+                    "action": "click('901')",
+                }
+            )
+        ]
+    )
+    cfg = BrowserCUAConfig(
+        arch="rua_dual_brain",
+        use_compact_axtree=True,
+        use_structured_memory=True,
+        use_stagnation_recovery=True,
+        use_screenshot=False,
+    )
+    agent = MiniSkydiveBrowserCUAAgent(cfg, s1_client=s1, s2_client=s2)  # type: ignore[arg-type]
+
+    obs_a = {
+        "task_id": "osc-1",
+        "goal_object": [{"type": "text", "text": "Book ride"}],
+        "url": "https://ride.example/",
+        "axtree_txt": "RootWebArea 'Ride'\n\t[84] textbox 'Pickup' value=''",
+        "extra_element_properties": {},
+        "last_action_error": "",
+    }
+    obs_b = {**obs_a, "axtree_txt": "RootWebArea 'Ride'\n\t[84] textbox 'Pickup' value='Golden Gates'\n\t[901] option 'Golden Gate Apartments'"}
+
+    agent.act(obs_a)
+    agent.act(obs_b)
+    agent.act(obs_a)
+    agent.act(obs_b)
+    # 5th step sees period-2 oscillation fill/clear/fill/clear even though obs alternated!
+    a5, i5 = agent.act(obs_a)
+    assert i5["brain"] == "S2_recover"
+    assert a5 == "click('901')"
+    assert agent.s2_calls == 1
+
+
+def test_rua_dual_brain_goback_loop_and_infeasible_gate() -> None:
+    s1 = _FakeLLMClient(
+        [
+            json.dumps({"thought": "open 1", "memory": "", "next_goal": "open", "action": "click('100')"}),
+            json.dumps({"thought": "back 1", "memory": "", "next_goal": "back", "action": "go_back()"}),
+            json.dumps({"thought": "open 2", "memory": "", "next_goal": "open", "action": "click('200')"}),
+            json.dumps({"thought": "back 2", "memory": "", "next_goal": "back", "action": "go_back()"}),
+            json.dumps({"thought": "give up", "memory": "", "next_goal": "abort", "action": "report_infeasible('No 3pm slot')"}),
+        ]
+    )
+    s2 = _FakeLLMClient(
+        [
+            # Step 5: S2_recover handles go_back ping-pong
+            json.dumps({"thought": "Use time filter!", "memory": "", "next_goal": "set time", "action": "select_option('55', '3:00 PM')"}),
+            # Step 6: S2 verifier rejects premature report_infeasible
+            json.dumps(
+                {
+                    "approved": False,
+                    "reason": "Did not check time dropdown yet.",
+                    "missing_steps": "Change time to 3:00 PM.",
+                    "override_action": "select_option('55', '3:00 PM')",
+                }
+            ),
+        ]
+    )
+    cfg = BrowserCUAConfig(
+        arch="rua_dual_brain",
+        use_compact_axtree=True,
+        use_structured_memory=True,
+        use_stagnation_recovery=True,
+        use_s2_verifier=True,
+        use_screenshot=False,
+    )
+    agent = MiniSkydiveBrowserCUAAgent(cfg, s1_client=s1, s2_client=s2)  # type: ignore[arg-type]
+
+    for i in range(4):
+        obs = {
+            "task_id": "od-1",
+            "goal_object": [{"type": "text", "text": "Book 3pm Italian"}],
+            "url": f"https://dining.example/p{i}",
+            "axtree_txt": f"RootWebArea 'Dining'\n\t[55] combobox 'Time' value='7:00 PM'\n\t[{100+i}] link 'Place {i}'",
+            "extra_element_properties": {},
+            "last_action_error": "",
+        }
+        agent.act(obs)
+
+    # Step 5 sees 2 go_back() calls in last 6 steps -> S2_recover!
+    obs5 = {
+        "task_id": "od-1",
+        "goal_object": [{"type": "text", "text": "Book 3pm Italian"}],
+        "url": "https://dining.example/list",
+        "axtree_txt": "RootWebArea 'Dining'\n\t[55] combobox 'Time' value='7:00 PM'",
+        "extra_element_properties": {},
+        "last_action_error": "",
+    }
+    a5, i5 = agent.act(obs5)
+    assert i5["brain"] == "S2_recover"
+    assert a5 == "select_option('55', '3:00 PM')"
+
+    # Step 6: S1 proposes report_infeasible -> S2 verifier rejects it!
+    obs6 = {**obs5, "url": "https://dining.example/list?t=3pm"}
+    a6, i6 = agent.act(obs6)
+    assert i6["brain"] == "S2_verify_reject"
+    assert a6 == "select_option('55', '3:00 PM')"
+
+
