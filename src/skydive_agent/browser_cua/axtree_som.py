@@ -222,7 +222,7 @@ def format_compact_axtree(
     axtree_txt: str,
     extra_element_properties: dict[str, dict[str, Any]] | None = None,
     *,
-    max_chars: int = 16000,
+    max_chars: int = 80000,
     visible_only_interactive: bool = False,
     include_center_coords: bool = False,
     viewport_width: int = 1280,
@@ -307,8 +307,21 @@ def format_compact_axtree(
             # Playwright click(bid) auto-scrolls inner dropdown/listbox menus, so keep menu options directly clickable!
             kept_visible.append(f"{compact_indent}[{bid}] {role}{clean_rest} [in-menu]")
         elif not visible_only_interactive:
-            # Keep off-screen interactive controls, headings, and stateful inputs in a compact tail section
-            if is_interactive or has_state or role in ("heading", "dialog", "alertdialog", "option"):
+            # Keep off-screen interactive controls, headings, stateful inputs, and (in wide-context mode)
+            # scrollable list/table rows so emails, messages, and search results are readable without blind scrolling!
+            keep_wide = max_chars >= 30000 and role in (
+                "listitem",
+                "row",
+                "cell",
+                "article",
+                "StaticText",
+                "paragraph",
+                "time",
+                "label",
+                "LabelText",
+                "generic",
+            ) and bool(rest.strip())
+            if is_interactive or has_state or keep_wide or role in ("heading", "dialog", "alertdialog", "option"):
                 # Tag direction relative to viewport
                 pos_tag = ""
                 if bbox is not None:
@@ -344,7 +357,7 @@ def build_element_index(
     axtree_txt: str,
     extra_element_properties: dict[str, dict[str, Any]] | None = None,
     *,
-    max_items: int = 80,
+    max_items: int = 250,
     viewport_width: int = 1280,
     viewport_height: int = 720,
 ) -> str:

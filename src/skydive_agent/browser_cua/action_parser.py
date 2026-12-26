@@ -1,6 +1,7 @@
 """Robust BrowserGym action parser, validator, and syntax sanitizer."""
 from __future__ import annotations
 
+import ast
 import json
 import re
 from dataclasses import dataclass, field
@@ -59,7 +60,7 @@ _BID_FIRST_ARG_ACTIONS = frozenset(
 )
 
 _ACTION_CALL_RE = re.compile(
-    r"\b(" + "|".join(sorted(ALLOWED_ACTIONS, key=len, reverse=True)) + r")\s*\(",
+    r"\b(" + "|".join(sorted(ALLOWED_ACTIONS, key=len, reverse=True)) + r")\(",
 )
 
 _CODE_BLOCK_RE = re.compile(r"```(?:python|action|json|text)?\s*(.*?)```", re.DOTALL)
@@ -120,12 +121,17 @@ def _sanitize_single_call(call: str, func_name: str) -> str:
     inner_start = call.find("(") + 1
     inner = call[inner_start:-1].strip()
 
-    # Fix unquoted numeric/alphanumeric first bid arg: e.g. click(42) -> click('42')
+    # Fix bracketed or unquoted first bid arg: e.g. click([42]), click('[42]'), or click(42) -> click('42')
     if func_name in _BID_FIRST_ARG_ACTIONS and inner:
-        bare_m = re.match(r"^([a-zA-Z0-9_-]+)\s*(,.*)?$", inner, re.DOTALL)
-        if bare_m and bare_m.group(1) not in ("True", "False", "None") and "=" not in bare_m.group(1):
-            rest = bare_m.group(2) or ""
-            call = f"{func_name}({bare_m.group(1)!r}{rest})"
+        bracket_m = re.match(r"^['\"]?\[([a-zA-Z0-9_-]+)\]['\"]?\s*(,.*)?$", inner, re.DOTALL)
+        if bracket_m:
+            rest = bracket_m.group(2) or ""
+            call = f"{func_name}({bracket_m.group(1)!r}{rest})"
+        else:
+            bare_m = re.match(r"^([a-zA-Z0-9_-]+)\s*(,.*)?$", inner, re.DOTALL)
+            if bare_m and bare_m.group(1) not in ("True", "False", "None") and "=" not in bare_m.group(1):
+                rest = bare_m.group(2) or ""
+                call = f"{func_name}({bare_m.group(1)!r}{rest})"
 
     # Fix drag_and_drop(12, 34) -> drag_and_drop('12', '34')
     if func_name == "drag_and_drop":
@@ -149,6 +155,14 @@ def _sanitize_single_call(call: str, func_name: str) -> str:
     return call
 
 
+def _is_valid_python_call(call: str) -> bool:
+    try:
+        tree = ast.parse(call, mode="eval")
+        return isinstance(tree.body, ast.Call)
+    except SyntaxError:
+        return False
+
+
 def sanitize_browsergym_action(
     action_str: str,
     *,
@@ -162,15 +176,16 @@ def sanitize_browsergym_action(
         s = s[:-1].strip()
 
     if not allow_multiaction:
-        m = _ACTION_CALL_RE.search(s)
-        if not m:
-            return "noop(500)"
-        call = _extract_balanced_call(s, m.start())
-        if not call:
-            return "noop(500)"
-        return _sanitize_single_call(call, m.group(1))
+        for m in _ACTION_CALL_RE.finditer(s):
+            call = _extract_balanced_call(s, m.start())
+            if not call:
+                continue
+            cleaned = _sanitize_single_call(call, m.group(1))
+            if _is_valid_python_call(cleaned):
+                return cleaned
+        return "noop(500)"
 
-    # Multi-action extraction: collect up to `max_actions` sequential balanced calls
+    # Multi-action extraction: collect up to `max_actions` sequential balanced valid calls
     calls: list[tuple[str, str]] = []
     pos = 0
     while pos < len(s) and len(calls) < max_actions:
@@ -179,8 +194,11 @@ def sanitize_browsergym_action(
             break
         call = _extract_balanced_call(s, m.start())
         if not call:
-            break
-        calls.append((m.group(1), _sanitize_single_call(call, m.group(1))))
+            pos = m.end()
+            continue
+        cleaned = _sanitize_single_call(call, m.group(1))
+        if _is_valid_python_call(cleaned):
+            calls.append((m.group(1), cleaned))
         pos = m.start() + len(call)
 
     if not calls:
@@ -245,6 +263,24 @@ def parse_agent_response(raw_text: str, *, allow_multiaction: bool = False) -> P
             raw_text=text,
             parse_mode="json",
         )
+
+    # 1b. Regex rescue if JSON had a minor escaping slip (e.g. unescaped newline in thought)
+    action_field_m = re.search(r'"action"\s*:\s*"((?:[^"\\]|\\.)+)"', text)
+    if action_field_m:
+        try:
+            unescaped = json.loads(f'"{action_field_m.group(1)}"')
+        except json.JSONDecodeError:
+            unescaped = action_field_m.group(1).replace("\\n", "\n")
+        if _ACTION_CALL_RE.search(unescaped):
+            mem_m = re.search(r'"memory"\s*:\s*"((?:[^"\\]|\\.)*)"', text)
+            thought_m = re.search(r'"thought"\s*:\s*"((?:[^"\\]|\\.)*)"', text)
+            return ParsedAgentTurn(
+                action=sanitize_browsergym_action(unescaped, allow_multiaction=allow_multiaction),
+                thought=(thought_m.group(1)[:400] if thought_m else text[:400]),
+                memory=(mem_m.group(1)[:1000] if mem_m else ""),
+                raw_text=text,
+                parse_mode="json_regex",
+            )
 
     # 2. Try fenced code blocks (prefer last block containing valid BrowserGym action(s))
     for bm in reversed(list(_CODE_BLOCK_RE.finditer(text))):

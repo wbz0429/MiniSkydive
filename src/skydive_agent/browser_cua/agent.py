@@ -66,11 +66,13 @@ class BrowserCUAConfig:
 
     # Observation / Grounding flags
     use_screenshot: bool = True
+    use_prev_screenshot: bool = False
     use_axtree: bool = True
     use_compact_axtree: bool = False
-    axtree_max_chars: int = 14000
+    axtree_max_chars: int = 80000
     use_som: bool = False
     use_element_index: bool = False
+    element_index_max: int = 250
     include_center_coords: bool = False
     screenshot_max_width: int = 1280
     screenshot_quality: int = 82
@@ -80,12 +82,13 @@ class BrowserCUAConfig:
     use_multiaction: bool = False
     max_steps: int = 25
     use_structured_memory: bool = False
+    memory_max_chars: int = 4000
     use_stagnation_recovery: bool = False
     stagnation_threshold: int = 2
     use_s2_verifier: bool = False
     max_verifier_rejections: int = 2
     use_s2_initial_plan: bool = False
-    history_window: int = 12
+    history_window: int = 40
     trace_dir: str = ""
 
 
@@ -170,6 +173,7 @@ class MiniSkydiveBrowserCUAAgent:
         self.working_memory: str = ""
         self.strategic_plan: str = ""
         self.last_fingerprint: str = ""
+        self.prev_screenshot_url: str | None = None
         self.stagnation_streak: int = 0
         self.loop_reason: str = ""
         self.verifier_rejections: int = 0
@@ -265,22 +269,25 @@ class MiniSkydiveBrowserCUAAgent:
                 ax_str += "\n... [truncated]"
 
         if self.cfg.use_element_index and ep:
-            elem_idx = build_element_index(raw_ax, ep, max_items=75)
+            elem_idx = build_element_index(raw_ax, ep, max_items=self.cfg.element_index_max)
             if elem_idx:
                 ax_str = f"# Visible Interactive Controls (bid & center coords)\n{elem_idx}\n\n# Accessibility Tree\n{ax_str}"
 
         img_url: str | None = None
+        prev_compact_url: str | None = None
         if self.cfg.use_screenshot and obs.get("screenshot") is not None:
-            shot = obs["screenshot"]
-            if self.cfg.use_som and ep:
-                shot = render_som_screenshot(shot, ep)
+            raw_shot = obs["screenshot"]
+            shot = render_som_screenshot(raw_shot, ep) if (self.cfg.use_som and ep) else raw_shot
             img_url = image_to_data_url(
                 shot,
                 max_width=self.cfg.screenshot_max_width,
                 quality=self.cfg.screenshot_quality,
             )
+            if self.cfg.use_prev_screenshot:
+                # Always store RAW unannotated screenshot for prev-frame diff so stale SoM bids never leak!
+                prev_compact_url = image_to_data_url(raw_shot, max_width=800, quality=72)
 
-        return ax_str, img_url, telemetry.to_prompt_header(), telemetry.fingerprint
+        return ax_str, img_url, telemetry.to_prompt_header(), telemetry.fingerprint, prev_compact_url
 
     def _format_history(self) -> str:
         if not self.traces:
@@ -288,9 +295,10 @@ class MiniSkydiveBrowserCUAAgent:
         recent = self.traces[-self.cfg.history_window :]
         lines = []
         for tr in recent:
-            err_note = f" | ERR: {tr.last_action_error[:120]}" if tr.last_action_error else ""
-            goal_note = f" ({tr.next_goal[:80]})" if tr.next_goal else ""
-            lines.append(f"Step {tr.step} [{tr.brain}]: {tr.action}{goal_note}{err_note}")
+            err_note = f" | ERR: {tr.last_action_error[:140]}" if tr.last_action_error else ""
+            goal_note = f" ({tr.next_goal[:90]})" if tr.next_goal else ""
+            act_inline = tr.action.replace("\n", " ; ")
+            lines.append(f"Step {tr.step} [{tr.brain}]: {act_inline}{goal_note}{err_note}")
         return "\n".join(lines)
 
     def _build_baseline_messages(
@@ -353,26 +361,29 @@ class MiniSkydiveBrowserCUAAgent:
 2. NEVER stop halfway! For transactional tasks (ordering, booking, sending email/message, creating calendar events, posting jobs, submitting forms, cancelling/modifying orders), you MUST complete the final submit/confirm/place-order/send button AND verify the confirmation state on screen before calling `send_msg_to_user(...)`.
 3. For dropdowns, autocomplete inputs, and date/time pickers (locations, restaurants, dates, times, recipients):
    - After typing into an autocomplete input with `fill`, check if a suggestion list appeared and CLICK the matching suggestion or press `Enter`.
-   - On booking/search sites (restaurants, hotels, flights, rentals, calendar), ALWAYS adjust the Date, Time, Party/Guest breakdown (Adults vs Children vs Infants), and Filters BEFORE concluding slots/items are unavailable, and ALWAYS verify the rendered date/time/guest/filter summary matches the goal before clicking Search or Confirm!
-   - NEVER give up with `report_infeasible` unless you have genuinely checked all relevant search filters, time/date pickers, and pagination.
-4. For scrolling, overlays, and inner dropdowns:
-   - If an option inside an open dropdown/listbox appears in the AX-tree with `[in-menu]`, you can `click(bid)` it DIRECTLY (Playwright auto-scrolls the inner menu!) instead of wasting steps scrolling the dropdown.
+   - On booking/search sites (restaurants, hotels, flights, rentals, calendar):
+     * ALWAYS adjust Date, Time, Party/Guest breakdown (Adults vs Children vs Infants), and Filters BEFORE concluding slots/items are unavailable, and verify rendered date/time/guest/filter chips match the goal before Search/Confirm!
+     * If a desired booking time slot isn't shown for the default party size/search, check adjacent search times (e.g., 30 min earlier) AND other party sizes (when the user did not specify party size) before ever concluding unavailable.
+     * On calendars: if the goal asks for a time RANGE (start–end) or RECURRENCE (e.g. Monday through Friday / weekly), use **Event** (not a Task without recurrence/end-time) and confirm Title, Date, Start/End Time, and Recurrence BEFORE clicking Save.
+   - NEVER give up with `report_infeasible` unless the goal is genuinely contradictory after exhausting search, filters, time/party options, and pagination.
+4. For scrolling, overlays, inner lists, and unlabeled icons:
+   - If an option inside an open dropdown/listbox (`[in-menu]`) OR an item inside an off-screen scrollable list/sidebar appears in the AX-tree, you can `click(bid)` it DIRECTLY (Playwright auto-scrolls the inner container!). To scroll an inner sidebar/list manually, `hover(bid_inside_list)` before `scroll(0, 500)`.
    - If a target button near the bottom/corner is partially covered by a floating chat bar or popup, `scroll(0, 300)` so the target moves into the clear center of the viewport.
    - Visually inspect unlabeled icon buttons (trash can = Delete, envelope = Mark read/unread, checkbox = Select, magnifying glass = Search) in the screenshot instead of wasting many steps hovering each icon one by one.
-5. Maintain accurate persistent `memory`: record all verified facts, names, visited items (so you never reopen the same listing twice), prices, dates, IDs, and completed vs remaining sub-steps.
+5. Maintain rich, accurate persistent `memory`: record all verified facts, names, visited items (so you never reopen the same listing twice), prices, dates, IDs, and completed vs remaining sub-steps.
 6. Multi-surface discovery & date filtering:
-   - NEVER guess or substitute a wrong person, item, date range, or filter! If a person/message/item is not in the default list after 1 search/scroll, check other surfaces immediately (Notifications, Sent/All Mail/Trash, Talent/Proposals, next page `>` pagination).
-   - When filtering/deleting items by date (e.g. "older than 2 months"), if a search operator does not filter as expected, simply inspect the visible date column in the list (usually sorted newest-to-oldest), paginate/scroll to the cutoff date, and directly select & act on the matching rows!
-7. If a `click(bid)` failed, toggled back and forth, or had no visible effect, IMMEDIATELY switch strategy: inspect modals/dropdowns at the bottom of the AX-tree, use `mouse_click(x, y)` on its `@(x,y)` center coordinate, press `Enter`/`Escape`, or choose a different UI control.
+   - NEVER guess or substitute a wrong person, item, date range, or filter! If a person/message/item is not in the default list after 1 search/scroll, check other surfaces immediately (Notifications, Sent/All Mail/Trash, Talent/Proposals, next page `>` pagination) AND inspect the full Off-screen section of the AX-tree!
+   - When filtering/deleting items by date (e.g. "older than 2 months"), if a search operator does not filter as expected, simply inspect the visible/off-screen date column in the list (usually sorted newest-to-oldest), paginate/scroll to the cutoff date, and directly select & act on the matching rows!
+7. If a `click(bid)` failed, toggled back and forth, or had no visible effect, IMMEDIATELY switch strategy: compare Previous vs Current screenshot to see what changed, inspect modals/dropdowns at the bottom of the AX-tree, use `mouse_click(x, y)` on its `@(x,y)` center coordinate, press `Enter`/`Escape`, or choose a different UI control.
 
 {action_docs}
 
 # Output Format (STRICT JSON ONLY)
 Return a single JSON object with keys:
-- "thought": concise analysis of current page state vs goal requirements (1-3 sentences)
-- "memory": updated persistent scratchpad of verified facts & completed/remaining sub-steps (keep concise, <= 600 chars)
+- "thought": concise analysis of what changed since last step and current page state vs goal requirements (1-3 sentences)
+- "memory": updated persistent scratchpad of verified facts & completed/remaining sub-steps (keep concise, <= 1500 chars)
 - "next_goal": immediate purpose of this action (<= 100 chars)
-- "action": {"1 to 3 newline-separated valid BrowserGym actions (ONLY batch deterministic steps on ALREADY-VISIBLE controls, e.g. fill + click Submit, fill + press Enter, or clicking '+' twice; NEVER batch across page loads, unopened modals, or send_msg_to_user!)" if self.cfg.use_multiaction else "exactly ONE valid BrowserGym action string (e.g. \"click('42')\" or \"fill('18', 'neck pillow')\")"}"""
+- "action": {"1 to 3 newline-separated valid BrowserGym actions (ONLY batch deterministic steps on ALREADY-VISIBLE controls, e.g. fill + click Submit, fill + press Enter, or clicking '+' twice; NEVER batch clicks on a dropdown/modal that has not opened yet, and NEVER batch with send_msg_to_user!)" if self.cfg.use_multiaction else "exactly ONE valid BrowserGym action string (e.g. \"click('42')\" or \"fill('18', 'neck pillow')\")"}"""
 
         advisory_blocks: list[str] = []
         remaining_steps = max(0, self.cfg.max_steps - self.step_count)
@@ -412,7 +423,12 @@ Return a single JSON object with keys:
             "Return ONLY the JSON object with thought, memory, next_goal, and action."
         )
         user_parts: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
+        if self.cfg.use_prev_screenshot and self.prev_screenshot_url:
+            user_parts.append({"type": "text", "text": "# Previous Step Screenshot (BEFORE your last action)"})
+            user_parts.append({"type": "image_url", "image_url": {"url": self.prev_screenshot_url, "detail": "low"}})
         if img_url:
+            if self.cfg.use_prev_screenshot and self.prev_screenshot_url:
+                user_parts.append({"type": "text", "text": "# Current Step Screenshot (AFTER your last action)"})
             user_parts.append({"type": "image_url", "image_url": {"url": img_url, "detail": "auto"}})
 
         return [
@@ -495,7 +511,7 @@ Return STRICT JSON ONLY:
                     f"# Working Memory\n{self.working_memory or '(none)'}\n\n"
                     f"# Action History\n{self._format_history()}\n\n"
                     f"# Current Browser State\n{telemetry_header}\n\n"
-                    f"# Current Page AX-Tree\n{ax_str[:10000]}\n\n"
+                    f"# Current Page AX-Tree\n{ax_str[:60000]}\n\n"
                     "Audit strictly and return JSON."
                 ),
             }
@@ -538,7 +554,7 @@ Return STRICT JSON ONLY:
         url = str(obs.get("url") or "")
         last_error = str(obs.get("last_action_error") or "").strip()
 
-        ax_str, img_url, telemetry_header, fingerprint = self._prepare_observation(obs)
+        ax_str, img_url, telemetry_header, fingerprint, next_prev_url = self._prepare_observation(obs)
 
         # Update stagnation & period-1/2 action-loop tracker
         if self.step_count > 1 and fingerprint == self.last_fingerprint:
@@ -605,7 +621,11 @@ Return STRICT JSON ONLY:
             allow_multiaction=(self.cfg.arch == "rua_dual_brain" and self.cfg.use_multiaction),
         )
         if turn.memory:
-            self.working_memory = turn.memory[:1000]
+            self.working_memory = turn.memory[: self.cfg.memory_max_chars]
+
+        # Store current frame as previous frame for next turn's visual diff
+        if self.cfg.use_prev_screenshot and next_prev_url:
+            self.prev_screenshot_url = next_prev_url
 
         action = turn.action
         s2_verdict = ""

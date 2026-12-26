@@ -60,6 +60,18 @@ def test_action_sanitizer_and_parser() -> None:
     assert turn2.parse_mode == "codeblock"
     assert turn2.action == "click('88')"
 
+    # Bracketed bid sanitization (e.g. click([2750]) -> click('2750'))
+    assert sanitize_browsergym_action("click([2750])") == "click('2750')"
+    assert sanitize_browsergym_action("click('[42]')") == "click('42')"
+    # Prose with parentheticals must NOT be misparsed as an invalid Python call
+    assert sanitize_browsergym_action("click (DOM re-rendered)", allow_multiaction=True) == "noop(500)"
+
+    # Regex rescue on malformed JSON with unescaped newline in thought
+    malformed = '{"thought": "Line 1\nLine 2", "memory": "ok", "action": "click([99])"}'
+    rescued = parse_agent_response(malformed, allow_multiaction=True)
+    assert rescued.parse_mode == "json_regex"
+    assert rescued.action == "click('99')"
+
     # Multi-action parsing + terminal safety separation
     multi = sanitize_browsergym_action("fill(12, 'laptop')\npress(12, 'Enter')", allow_multiaction=True)
     assert multi == "fill('12', 'laptop')\npress('12', 'Enter')"
@@ -375,5 +387,42 @@ def test_rua_dual_brain_goback_loop_and_infeasible_gate() -> None:
     a6, i6 = agent.act(obs6)
     assert i6["brain"] == "S2_verify_reject"
     assert a6 == "select_option('55', '3:00 PM')"
+
+
+def test_rua_v4_prev_and_curr_screenshot_attached() -> None:
+    s1 = _FakeLLMClient(
+        [
+            json.dumps({"thought": "s1", "memory": "m1", "next_goal": "g1", "action": "click('10')"}),
+            json.dumps({"thought": "s2", "memory": "m2", "next_goal": "g2", "action": "click('11')"}),
+        ]
+    )
+    cfg = BrowserCUAConfig(
+        arch="rua_dual_brain",
+        use_compact_axtree=True,
+        use_structured_memory=True,
+        use_screenshot=True,
+        use_prev_screenshot=True,
+    )
+    agent = MiniSkydiveBrowserCUAAgent(cfg, s1_client=s1, s2_client=s1)  # type: ignore[arg-type]
+    obs1 = {
+        "task_id": "vis-1",
+        "goal_object": [{"type": "text", "text": "Click next"}],
+        "url": "https://ex.com/",
+        "axtree_txt": "RootWebArea 'Ex'\n\t[10] button 'Next'",
+        "extra_element_properties": {},
+        "screenshot": Image.new("RGB", (640, 360), (200, 200, 200)),
+        "last_action_error": "",
+    }
+    agent.act(obs1)
+    # Turn 1: only 1 image_url (current)
+    parts1 = s1.calls[0]["messages"][1]["content"]
+    assert sum(1 for p in parts1 if p["type"] == "image_url") == 1
+
+    obs2 = {**obs1, "screenshot": Image.new("RGB", (640, 360), (100, 220, 100))}
+    agent.act(obs2)
+    # Turn 2: 2 image_urls (previous + current visual diff!)
+    parts2 = s1.calls[1]["messages"][1]["content"]
+    assert sum(1 for p in parts2 if p["type"] == "image_url") == 2
+
 
 

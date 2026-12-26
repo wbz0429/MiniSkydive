@@ -245,8 +245,9 @@ def main() -> int:
     parser.add_argument("--boot-retries", type=int, default=2, help="Retries ONLY for n_steps==0 cold-boot network timeouts")
     # Feature toggles for clean ablation
     parser.add_argument("--compact-axtree", action="store_true")
-    parser.add_argument("--axtree-max-chars", type=int, default=14000)
+    parser.add_argument("--axtree-max-chars", type=int, default=80000)
     parser.add_argument("--som", action="store_true")
+    parser.add_argument("--prev-screenshot", action="store_true")
     parser.add_argument("--element-index", action="store_true")
     parser.add_argument("--center-coords", action="store_true")
     parser.add_argument("--extended-actions", action="store_true")
@@ -255,13 +256,18 @@ def main() -> int:
     parser.add_argument("--stagnation-recovery", action="store_true")
     parser.add_argument("--s2-verifier", action="store_true")
     parser.add_argument("--s2-initial-plan", action="store_true")
-    parser.add_argument("--preset", default="", choices=["", "baseline", "rua_full", "rua_v3"], help="Shorthand preset flags")
+    parser.add_argument(
+        "--preset",
+        default="",
+        choices=["", "baseline", "rua_full", "rua_v3", "rua_v4"],
+        help="Shorthand preset flags",
+    )
     parser.add_argument("--append-tsv", action="store_true")
     parser.add_argument("--status", default="CANDIDATE")
     parser.add_argument("--notes", default="")
     args = parser.parse_args()
 
-    if args.preset in ("rua_full", "rua_v3"):
+    if args.preset in ("rua_full", "rua_v3", "rua_v4"):
         args.arch = "rua_dual_brain"
         args.compact_axtree = True
         args.som = True
@@ -271,8 +277,11 @@ def main() -> int:
         args.structured_memory = True
         args.stagnation_recovery = True
         args.s2_verifier = True
-        if args.preset == "rua_v3":
+        if args.preset in ("rua_v3", "rua_v4"):
             args.multiaction = True
+        if args.preset == "rua_v4":
+            args.prev_screenshot = True
+            args.axtree_max_chars = max(args.axtree_max_chars, 80000)
 
     version, tasks = resolve_task_list(args.split)
 
@@ -292,6 +301,7 @@ def main() -> int:
         use_compact_axtree=args.compact_axtree,
         axtree_max_chars=args.axtree_max_chars,
         use_som=args.som,
+        use_prev_screenshot=args.prev_screenshot,
         use_element_index=args.element_index,
         include_center_coords=args.center_coords,
         use_extended_actions=args.extended_actions,
@@ -378,6 +388,17 @@ def main() -> int:
     print("\n================ REAL BENCH SUMMARY ================", flush=True)
     print(f"Exp ID      : {args.exp_id} ({args.split})", flush=True)
     print(f"Score       : {passed}/{total} ({pass_rate:.1f}%)", flush=True)
+    if args.split == "full111":
+        dev_set = set(DEV20_TASKS)
+        dev_recs = [r for r in records if r["task_name"] in dev_set]
+        ho_recs = [r for r in records if r["task_name"] not in dev_set]
+        dp = sum(1 for r in dev_recs if r["success"])
+        hp = sum(1 for r in ho_recs if r["success"])
+        print(
+            f"Split Check : Dev-20 = {dp}/{len(dev_recs)} ({dp/max(1,len(dev_recs))*100:.1f}%) | "
+            f"Unseen HeldOut-91 = {hp}/{len(ho_recs)} ({hp/max(1,len(ho_recs))*100:.1f}%)",
+            flush=True,
+        )
     print(f"Avg Steps   : {avg_steps:.2f} | Wall Time: {wall_s:.1f}s | Boot Errors: {infra_errors}", flush=True)
     print(f"Tokens      : prompt={total_ptok:,} completion={total_ctok:,} | S2 calls={total_s2}", flush=True)
     print("Per-Site Breakdown:", flush=True)
