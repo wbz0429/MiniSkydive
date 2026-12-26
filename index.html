@@ -1,0 +1,578 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MiniSkydive RUA Browser-CUA × REAL Bench SOTA 评测可视化平台</title>
+  <style>
+    :root {
+      --bg: #0b0f19;
+      --surface: #121826;
+      --surface-2: #1a2235;
+      --border: #263149;
+      --text: #e6edf7;
+      --muted: #93a3bc;
+      --accent: #38bdf8;
+      --accent-2: #818cf8;
+      --pass: #22c55e;
+      --fail: #ef4444;
+      --warn: #f59e0b;
+      --radius: 14px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", sans-serif;
+      background: radial-gradient(circle at top right, #16223b 0%, var(--bg) 52%);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .container { max-width: 1440px; margin: 0 auto; padding: 28px 24px 64px; }
+    header.hero {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 20px;
+      padding: 28px 30px; border-radius: 18px;
+      background: linear-gradient(135deg, rgba(56,189,248,0.14), rgba(129,140,248,0.12) 55%, rgba(18,24,38,0.92));
+      border: 1px solid rgba(56,189,248,0.28);
+      margin-bottom: 24px;
+    }
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px; padding: 4px 12px; border-radius: 999px;
+      font-size: 12px; font-weight: 600; letter-spacing: 0.03em;
+      background: rgba(56,189,248,0.16); color: var(--accent); border: 1px solid rgba(56,189,248,0.35);
+    }
+    h1 { margin: 10px 0 6px; font-size: 28px; font-weight: 800; letter-spacing: -0.02em; }
+    .subtitle { margin: 0; color: var(--muted); font-size: 14px; max-width: 760px; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); gap: 14px; margin-bottom: 24px; }
+    .kpi {
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px 20px;
+    }
+    .kpi-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+    .kpi-value { font-size: 30px; font-weight: 800; margin-top: 6px; letter-spacing: -0.02em; }
+    .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .kpi.highlight { border-color: rgba(34,197,94,0.45); background: linear-gradient(180deg, rgba(34,197,94,0.09), var(--surface)); }
+    .kpi.highlight .kpi-value { color: #4ade80; }
+    .kpi.blue .kpi-value { color: var(--accent); }
+    .grid-2 { display: grid; grid-template-columns: 1.15fr 1fr; gap: 18px; margin-bottom: 24px; }
+    @media (max-width: 1024px) { .grid-2 { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 20px 22px;
+      margin-bottom: 20px;
+    }
+    .card h2 { margin: 0 0 14px; font-size: 17px; font-weight: 700; display: flex; justify-content: space-between; align-items: center; }
+    .bar-row { display: grid; grid-template-columns: 230px 1fr 64px; align-items: center; gap: 12px; margin-bottom: 10px; font-size: 13px; }
+    .bar-label { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .bar-row.ours .bar-label { color: #fff; font-weight: 700; }
+    .bar-track { height: 14px; background: var(--surface-2); border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
+    .bar-fill { height: 100%; border-radius: 999px; background: #475569; transition: width 0.5s ease; }
+    .bar-row.ours .bar-fill { background: linear-gradient(90deg, #22c55e, #38bdf8); box-shadow: 0 0 12px rgba(56,189,248,0.45); }
+    .bar-pct { text-align: right; font-variant-numeric: tabular-nums; font-weight: 700; }
+    .bar-row.ours .bar-pct { color: #4ade80; }
+
+    .site-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; }
+    .site-chip {
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 11px 13px;
+      cursor: pointer; transition: border-color 0.15s, transform 0.15s;
+    }
+    .site-chip:hover, .site-chip.active { border-color: var(--accent); transform: translateY(-1px); }
+    .site-chip-top { display: flex; justify-content: space-between; font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+    .mini-bar { height: 6px; border-radius: 999px; background: #0f172a; overflow: hidden; }
+    .mini-bar > div { height: 100%; background: linear-gradient(90deg, #38bdf8, #22c55e); }
+
+    table.iter-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    table.iter-table th, table.iter-table td { padding: 9px 10px; border-bottom: 1px solid var(--border); text-align: left; }
+    table.iter-table th { color: var(--muted); font-weight: 600; font-size: 12px; }
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+    .pill.pass { background: rgba(34,197,94,0.16); color: #4ade80; border: 1px solid rgba(34,197,94,0.35); }
+    .pill.fail { background: rgba(239,68,68,0.16); color: #f87171; border: 1px solid rgba(239,68,68,0.35); }
+    .pill.heldout { background: rgba(129,140,248,0.18); color: #a5b4fc; border: 1px solid rgba(129,140,248,0.38); }
+    .pill.dev { background: rgba(245,158,11,0.16); color: #fbbf24; border: 1px solid rgba(245,158,11,0.35); }
+    .pill.video { background: rgba(56,189,248,0.16); color: #38bdf8; border: 1px solid rgba(56,189,248,0.35); }
+    .pill.s1 { background: rgba(56,189,248,0.14); color: #7dd3fc; }
+    .pill.s2 { background: rgba(168,85,247,0.22); color: #d8b4fe; }
+    .pill.reject { background: rgba(245,158,11,0.22); color: #fcd34d; }
+
+    .toolbar { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; align-items: center; }
+    .toolbar input, .toolbar select {
+      background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
+      border-radius: 9px; padding: 8px 12px; font-size: 13px; outline: none;
+    }
+    .toolbar input { flex: 1; min-width: 240px; }
+    .toolbar input:focus, .toolbar select:focus { border-color: var(--accent); }
+
+    .explorer-layout { display: grid; grid-template-columns: 380px 1fr; gap: 18px; align-items: start; }
+    @media (max-width: 1100px) { .explorer-layout { grid-template-columns: 1fr; } }
+    .task-list {
+      max-height: 780px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding-right: 4px;
+    }
+    .task-item {
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px;
+      cursor: pointer; transition: border-color 0.15s, background 0.15s;
+    }
+    .task-item:hover { border-color: #475569; }
+    .task-item.selected { border-color: var(--accent); background: rgba(56,189,248,0.09); }
+    .task-item-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
+    .task-id { font-weight: 700; font-size: 13px; }
+    .task-goal-preview { font-size: 12.5px; color: var(--muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+
+    .studio {
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 14px; padding: 20px;
+    }
+    .studio-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 14px; }
+    .goal-box {
+      background: #0f1625; border-left: 3px solid var(--accent); padding: 12px 15px; border-radius: 8px;
+      font-size: 14.5px; font-weight: 500; margin-bottom: 14px;
+    }
+    .std-box {
+      background: rgba(129,140,248,0.08); border: 1px solid rgba(129,140,248,0.28); border-radius: 10px;
+      padding: 12px 15px; margin-bottom: 16px; font-size: 13px;
+    }
+    .std-box h3 { margin: 0 0 6px; font-size: 13px; color: #c7d2fe; text-transform: uppercase; letter-spacing: 0.04em; }
+    .std-box ul { margin: 6px 0 0; padding-left: 18px; color: var(--muted); }
+    .video-wrap {
+      background: #05080f; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; margin-bottom: 16px;
+    }
+    .video-wrap video, .video-wrap img {
+      display: block; width: 100%; max-height: 460px; object-fit: contain; background: #000;
+    }
+    .video-controls {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px;
+      padding: 10px 14px; background: #0d1320; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted);
+    }
+    .speed-btn {
+      background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 4px 9px; font-size: 12px; cursor: pointer;
+    }
+    .speed-btn.active, .speed-btn:hover { border-color: var(--accent); color: var(--accent); }
+    .no-video {
+      padding: 36px 20px; text-align: center; color: var(--muted); font-size: 13px;
+    }
+    .timeline { display: flex; flex-direction: column; gap: 8px; max-height: 440px; overflow-y: auto; padding-right: 4px; }
+    .step-card {
+      background: #0f1625; border: 1px solid var(--border); border-radius: 10px; padding: 10px 13px;
+      cursor: pointer; transition: border-color 0.12s;
+    }
+    .step-card:hover, .step-card.active { border-color: var(--accent); }
+    .step-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 5px; font-size: 12px; }
+    .step-action {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px;
+      background: #090d16; color: #7dd3fc; padding: 6px 9px; border-radius: 6px;
+      overflow-x: auto; white-space: pre-wrap; word-break: break-all; margin: 4px 0;
+    }
+    .step-thought { font-size: 12.5px; color: #cbd5e1; margin-top: 4px; }
+    .step-verdict { font-size: 12px; color: #fcd34d; margin-top: 4px; }
+    .step-err { font-size: 12px; color: #f87171; margin-top: 4px; }
+    .response-box {
+      background: rgba(34,197,94,0.08); border: 1px solid rgba(34,197,94,0.28); border-radius: 10px;
+      padding: 11px 14px; font-size: 13px; margin-bottom: 14px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header class="hero">
+      <div>
+        <span class="badge">MINISKYDIVE RUA DUAL-BRAIN BROWSER-CUA × REAL BENCH</span>
+        <h1>REAL Bench 公开基准 SOTA 评测可视化平台</h1>
+        <p class="subtitle">
+          100% 确定性程序判分（真实全栈商业站点 Redux/后端状态校验 · 零作弊 · 防过拟合留出验证）。
+          支持逐题查看 <strong>任务题目</strong>、<strong>客观评判标准</strong>、<strong>Skydive 浏览器操作录屏</strong> 与 <strong>RUA 快慢双脑执行轨迹</strong>。
+        </p>
+      </div>
+      <div id="heroMeta" style="text-align:right;font-size:13px;color:var(--muted);"></div>
+    </header>
+
+    <section class="kpi-grid" id="kpiGrid"></section>
+
+    <section class="grid-2">
+      <div class="card">
+        <h2><span>公开榜单 SOTA 对比（REAL Score）</span><span style="font-size:12px;color:var(--muted);">arXiv:2504.11543 / realevals.xyz</span></h2>
+        <div id="leaderboardChart"></div>
+      </div>
+      <div class="card">
+        <h2><span>分站点得分明细（点击筛选站点）</span><span id="siteClearHint" style="font-size:12px;color:var(--accent);cursor:pointer;">显示全部</span></h2>
+        <div class="site-grid" id="siteGrid"></div>
+        <div id="extraSuitesBox" style="margin-top:14px;"></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2><span>AutoResearch 迭代演进曲线（results.tsv）</span><span style="font-size:12px;color:var(--muted);">严格 KEEP / REVERT 纪律</span></h2>
+      <div style="overflow-x:auto;">
+        <table class="iter-table" id="iterTable">
+          <thead>
+            <tr>
+              <th>Exp ID</th><th>Split</th><th>Score</th><th>Pass Rate</th><th>Avg Steps</th><th>Wall Time</th><th>S1 / S2 Models</th><th>Status</th><th>Notes</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2><span>交互式评测回放工作台（题目 + 评判标准 + Skydive 操作录屏）</span><span id="filterCount" style="font-size:13px;color:var(--muted);"></span></h2>
+      <div class="toolbar">
+        <input type="text" id="searchInput" placeholder="搜索题号、站点或题目关键词（如 omnizon / order / calendar / flight）..." />
+        <select id="siteFilter"><option value="ALL">全部站点</option></select>
+        <select id="splitFilter">
+          <option value="ALL">全部分组（v2 + v1 OOD）</option>
+          <option value="HeldOut-91">仅 v2 未见留出集 (HeldOut-91)</option>
+          <option value="Dev-20">仅 v2 开发筛选集 (Dev-20)</option>
+          <option value="OOD-v1">仅跨基准 OOD 集 (v1det47 · 含机票/房产)</option>
+        </select>
+        <select id="statusFilter">
+          <option value="ALL">全部结果</option>
+          <option value="PASS">仅通过 (PASS)</option>
+          <option value="FAIL">仅失败 (FAIL)</option>
+        </select>
+        <select id="videoFilter">
+          <option value="ALL">全部任务</option>
+          <option value="VIDEO">仅有操作录屏</option>
+        </select>
+      </div>
+
+      <div class="explorer-layout">
+        <div class="task-list" id="taskList"></div>
+        <div class="studio" id="studio">
+          <div style="padding:40px;text-align:center;color:var(--muted);">请从左侧选择任意任务查看题目、评判标准与 Skydive 操作录屏。</div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    let DATA = null;
+    let selectedTaskId = null;
+    let activeSite = "ALL";
+
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+
+    async function init() {
+      const resp = await fetch("./data.json");
+      DATA = await resp.json();
+      renderHero();
+      renderKPIs();
+      renderLeaderboard();
+      renderSites();
+      renderIterations();
+      populateSiteSelect();
+      bindFilters();
+      // Select first task with a video if available, otherwise first task
+      const firstVid = DATA.tasks.find(t => t.media && t.media.video);
+      selectedTaskId = (firstVid || DATA.tasks[0] || {}).task_name || null;
+      renderTaskList();
+      if (selectedTaskId) renderStudio(selectedTaskId);
+    }
+
+    function renderHero() {
+      const e = DATA.primary_exp;
+      document.getElementById("heroMeta").innerHTML = `
+        <div>实验 ID: <strong style="color:#fff">${esc(e.exp_id)}</strong></div>
+        <div>Commit: <code>${esc(e.commit)}</code> · Split: <strong>${esc(e.split)}</strong></div>
+        <div>双脑配置: S1 <code>${esc(e.s1_model)}</code> / S2 <code>${esc(e.s2_model)}</code></div>
+      `;
+    }
+
+    function renderKPIs() {
+      const e = DATA.primary_exp;
+      const cards = [
+        { cls: "highlight", label: `全量评测得分 (${e.split})`, val: `${e.pass_rate_pct.toFixed(1)}%`, sub: `${e.passed} / ${e.total} 任务程序判分通过` },
+        { cls: "blue", label: "未见留出集 (HeldOut-91)", val: e.heldout_total ? `${e.heldout_pct.toFixed(1)}%` : "—", sub: e.heldout_total ? `${e.heldout_passed} / ${e.heldout_total} 完全未见题（防过拟合校验）` : "当前为筛选集" },
+        { cls: "", label: "开发筛选集 (Dev-20)", val: `${e.dev20_pct.toFixed(1)}%`, sub: `${e.dev20_passed} / ${e.dev20_total} 任务通过` },
+        { cls: "", label: "平均执行步数", val: `${Number(e.avg_steps).toFixed(2)}`, sub: `总耗时 ${(Number(e.wall_s)/60).toFixed(1)} 分钟` },
+        { cls: "", label: "已收录操作录屏", val: `${e.video_count}`, sub: `共 ${DATA.tasks.length} 条完整双脑轨迹` },
+      ];
+      document.getElementById("kpiGrid").innerHTML = cards.map(c => `
+        <div class="kpi ${c.cls}">
+          <div class="kpi-label">${esc(c.label)}</div>
+          <div class="kpi-value">${esc(c.val)}</div>
+          <div class="kpi-sub">${esc(c.sub)}</div>
+        </div>
+      `).join("");
+    }
+
+    function renderLeaderboard() {
+      const rows = [...DATA.leaderboard].reverse();
+      document.getElementById("leaderboardChart").innerHTML = rows.map(r => `
+        <div class="bar-row ${r.kind === "ours" ? "ours" : ""}">
+          <div class="bar-label" title="${esc(r.name)}">${esc(r.name)}</div>
+          <div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, r.score)}%"></div></div>
+          <div class="bar-pct">${r.score.toFixed(1)}%</div>
+        </div>
+      `).join("");
+    }
+
+    function renderSites() {
+      const entries = Object.entries(DATA.per_site);
+      document.getElementById("siteGrid").innerHTML = entries.map(([site, st]) => {
+        const pct = st.total ? (st.passed / st.total * 100) : 0;
+        return `
+          <div class="site-chip ${activeSite === site ? "active" : ""}" data-site="${esc(site)}">
+            <div class="site-chip-top">
+              <span>${esc(st.label || site)}</span>
+              <span style="color:${pct >= 70 ? '#4ade80' : pct >= 50 ? '#38bdf8' : '#fbbf24'}">${st.passed}/${st.total} (${pct.toFixed(0)}%)</span>
+            </div>
+            <div class="mini-bar"><div style="width:${pct}%"></div></div>
+          </div>
+        `;
+      }).join("");
+
+      document.querySelectorAll(".site-chip").forEach(el => {
+        el.addEventListener("click", () => {
+          const s = el.dataset.site;
+          activeSite = (activeSite === s) ? "ALL" : s;
+          document.getElementById("siteFilter").value = activeSite;
+          renderSites();
+          renderTaskList();
+        });
+      });
+
+      document.getElementById("siteClearHint").onclick = () => {
+        activeSite = "ALL";
+        document.getElementById("siteFilter").value = "ALL";
+        renderSites();
+        renderTaskList();
+      };
+
+      const ex = DATA.extra_suites || [];
+      if (ex.length) {
+        document.getElementById("extraSuitesBox").innerHTML = ex.map(s => `
+          <div style="padding:10px 12px;border-radius:10px;background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.28);font-size:12.5px;">
+            <strong>跨基准 OOD 验证 (${esc(s.split)} · ${esc(s.exp_id)})</strong>:
+            <span style="color:#4ade80;font-weight:700;margin-left:6px;">${s.passed}/${s.total} (${Number(s.pass_rate_pct).toFixed(1)}%)</span>
+            <span style="color:var(--muted);margin-left:8px;">覆盖全新未见商业站点（含 FlyUnified 机票 / Zilloft 房产等）</span>
+          </div>
+        `).join("");
+      }
+    }
+
+    function renderIterations() {
+      const tbody = document.querySelector("#iterTable tbody");
+      tbody.innerHTML = (DATA.iterations || []).map(r => {
+        const cls = r.status === "KEEP" || r.status === "FULL_EVAL" || r.status === "SOTA" ? "pass" : r.status === "REVERT" ? "fail" : "dev";
+        return `
+          <tr>
+            <td><strong>${esc(r.exp_id)}</strong></td>
+            <td>${esc(r.split)}</td>
+            <td>${r.passed}/${r.total}</td>
+            <td><strong>${r.pass_rate_pct.toFixed(1)}%</strong></td>
+            <td>${r.avg_steps.toFixed(2)}</td>
+            <td>${r.wall_s.toFixed(0)}s</td>
+            <td style="font-size:12px;">${esc(r.s1_model)} / ${esc(r.s2_model)}</td>
+            <td><span class="pill ${cls}">${esc(r.status)}</span></td>
+            <td style="color:var(--muted);font-size:12px;max-width:340px;">${esc(r.notes)}</td>
+          </tr>
+        `;
+      }).join("");
+    }
+
+    function populateSiteSelect() {
+      const sel = document.getElementById("siteFilter");
+      const allSites = {};
+      DATA.tasks.forEach(t => {
+        if (!allSites[t.site]) allSites[t.site] = { label: t.site_label || t.site, passed: 0, total: 0 };
+        allSites[t.site].total += 1;
+        if (t.success) allSites[t.site].passed += 1;
+      });
+      Object.entries(allSites).sort((a, b) => a[0].localeCompare(b[0])).forEach(([site, st]) => {
+        const opt = document.createElement("option");
+        opt.value = site;
+        opt.textContent = `${st.label} (${st.passed}/${st.total})`;
+        sel.appendChild(opt);
+      });
+    }
+
+    function bindFilters() {
+      ["searchInput", "siteFilter", "splitFilter", "statusFilter", "videoFilter"].forEach(id => {
+        document.getElementById(id).addEventListener("input", () => {
+          activeSite = document.getElementById("siteFilter").value;
+          renderSites();
+          renderTaskList();
+        });
+      });
+    }
+
+    function filteredTasks() {
+      const q = document.getElementById("searchInput").value.trim().toLowerCase();
+      const site = document.getElementById("siteFilter").value;
+      const split = document.getElementById("splitFilter").value;
+      const status = document.getElementById("statusFilter").value;
+      const vid = document.getElementById("videoFilter").value;
+      return DATA.tasks.filter(t => {
+        if (site !== "ALL" && t.site !== site) return false;
+        if (split !== "ALL" && t.split_tag !== split) return false;
+        if (status === "PASS" && !t.success) return false;
+        if (status === "FAIL" && t.success) return false;
+        if (vid === "VIDEO" && !(t.media && (t.media.video || (t.media.frames && t.media.frames.length)))) return false;
+        if (q && !(t.task_name.toLowerCase().includes(q) || t.goal.toLowerCase().includes(q) || t.site_label.toLowerCase().includes(q))) return false;
+        return true;
+      });
+    }
+
+    function renderTaskList() {
+      const items = filteredTasks();
+      document.getElementById("filterCount").textContent = `显示 ${items.length} / ${DATA.tasks.length} 题`;
+      const box = document.getElementById("taskList");
+      box.innerHTML = items.map(t => {
+        const hasVid = t.media && (t.media.video || (t.media.frames && t.media.frames.length));
+        return `
+          <div class="task-item ${t.task_name === selectedTaskId ? "selected" : ""}" data-id="${esc(t.task_name)}">
+            <div class="task-item-top">
+              <span class="task-id">${esc(t.task_name)}</span>
+              <span style="display:flex;gap:5px;flex-wrap:wrap;">
+                ${hasVid ? '<span class="pill video">▶ 录屏</span>' : ''}
+                <span class="pill ${t.split_tag === 'HeldOut-91' ? 'heldout' : 'dev'}">${esc(t.split_tag)}</span>
+                <span class="pill ${t.success ? 'pass' : 'fail'}">${t.success ? 'PASS' : 'FAIL'}</span>
+              </span>
+            </div>
+            <div class="task-goal-preview">${esc(t.goal)}</div>
+            <div style="margin-top:6px;font-size:11.5px;color:var(--muted);">
+              ${esc(t.site_label)} · ${t.n_steps} 步 · ${t.wall_time.toFixed(1)}s · S2=${t.s2_calls}
+            </div>
+          </div>
+        `;
+      }).join("");
+
+      box.querySelectorAll(".task-item").forEach(el => {
+        el.addEventListener("click", () => {
+          selectedTaskId = el.dataset.id;
+          renderTaskList();
+          renderStudio(selectedTaskId);
+        });
+      });
+    }
+
+    function renderStudio(taskId) {
+      const t = DATA.tasks.find(x => x.task_name === taskId);
+      if (!t) return;
+      const studio = document.getElementById("studio");
+      const m = t.media || {};
+      const std = t.eval_standard || {};
+      let mediaHtml = "";
+
+      if (m.video) {
+        mediaHtml = `
+          <div class="video-wrap">
+            <video id="replayVideo" controls playsinline preload="metadata" ${m.poster ? `poster="./${esc(m.poster)}"` : ""}>
+              <source src="./${esc(m.video)}" type="video/mp4" />
+            </video>
+            <div class="video-controls">
+              <span>🎬 MiniSkydive 浏览器实时操作录屏 (${esc(t.task_name)}) — 点击下方任意步骤可同步跳转</span>
+              <div style="display:flex;gap:6px;">
+                <button class="speed-btn" data-spd="0.5">0.5x</button>
+                <button class="speed-btn active" data-spd="1">1x</button>
+                <button class="speed-btn" data-spd="1.5">1.5x</button>
+                <button class="speed-btn" data-spd="2">2x</button>
+              </div>
+            </div>
+          </div>
+        `;
+      } else if (m.frames && m.frames.length) {
+        mediaHtml = `
+          <div class="video-wrap">
+            <img id="frameViewer" src="./${esc(m.frames[0])}" alt="Step screenshot" />
+            <div class="video-controls">
+              <span id="frameLabel">📷 关键帧回放：第 1 / ${m.frames.length} 帧</span>
+              <div style="display:flex;gap:6px;">
+                <button class="speed-btn" id="prevFrame">◀ 上一步</button>
+                <button class="speed-btn" id="playFrames">▶ 自动播放</button>
+                <button class="speed-btn" id="nextFrame">下一步 ▶</button>
+              </div>
+            </div>
+          </div>
+        `;
+      } else {
+        mediaHtml = `
+          <div class="video-wrap">
+            <div class="no-video">
+              当前任务保存了完整 RUA 双脑步骤轨迹（共 ${t.steps.length} 步），暂无 MP4 录屏文件。<br/>
+              可在顶部筛选栏选择 <strong>“仅有操作录屏”</strong> 立即观看所有带真实操作视频的精选回放。
+            </div>
+          </div>
+        `;
+      }
+
+      const checksHtml = (std.eval_checks || []).map(c => `<li>${esc(c)}</li>`).join("");
+      const stepsHtml = (t.steps || []).map((st, idx) => {
+        const bCls = st.brain.includes("reject") ? "reject" : st.brain.startsWith("S2") ? "s2" : "s1";
+        return `
+          <div class="step-card" data-step-idx="${idx}">
+            <div class="step-top">
+              <div>
+                <strong>Step ${st.step}</strong>
+                <span class="pill ${bCls}" style="margin-left:6px;">${esc(st.brain)}</span>
+                <span style="color:var(--muted);margin-left:6px;">${esc(st.next_goal)}</span>
+              </div>
+              <span style="color:var(--muted);">${st.elapsed_ms ? Math.round(st.elapsed_ms) + "ms" : ""}</span>
+            </div>
+            <div class="step-action">${esc(st.action)}</div>
+            ${st.thought ? `<div class="step-thought">💭 ${esc(st.thought)}</div>` : ""}
+            ${st.s2_verdict ? `<div class="step-verdict">🛡️ S2 核验: ${esc(st.s2_verdict)}</div>` : ""}
+            ${st.error ? `<div class="step-err">⚠️ Error: ${esc(st.error)}</div>` : ""}
+          </div>
+        `;
+      }).join("");
+
+      studio.innerHTML = `
+        <div class="studio-header">
+          <div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <h2 style="margin:0;font-size:20px;">${esc(t.task_name)}</h2>
+              <span class="pill ${t.success ? 'pass' : 'fail'}">${t.success ? '✅ PASS (Reward 1.0)' : '❌ FAIL (Reward 0.0)'}</span>
+              <span class="pill ${t.split_tag === 'HeldOut-91' ? 'heldout' : 'dev'}">${esc(t.split_tag)}</span>
+              <span class="badge">${esc(t.site_label)}</span>
+            </div>
+            <div style="font-size:12.5px;color:var(--muted);margin-top:6px;">
+              难度: ${esc(std.difficulty || 'standard')} · 步数: ${t.n_steps} · 耗时: ${t.wall_time.toFixed(1)}s · S2 介入: ${t.s2_calls} 次 · Tokens: ${(t.prompt_tokens + t.completion_tokens).toLocaleString()}
+            </div>
+          </div>
+        </div>
+
+        <div class="goal-box"><strong>🎯 任务题目：</strong>${esc(t.goal)}</div>
+
+        <div class="std-box">
+          <h3>⚖️ 客观程序评判标准（REAL Bench Backend State-Diff）</h3>
+          <div>${esc(std.eval_summary || "后端应用状态差分程序化自动评测")}</div>
+          ${checksHtml ? `<ul>${checksHtml}</ul>` : ""}
+        </div>
+
+        ${mediaHtml}
+
+        ${t.agent_response ? `<div class="response-box"><strong>🤖 Skydive 最终回复：</strong>${esc(t.agent_response)}</div>` : ""}
+
+        <h3 style="margin:14px 0 10px;font-size:14px;color:#cbd5e1;">🧠 RUA 快慢双脑执行轨迹（共 ${t.steps.length} 步）</h3>
+        <div class="timeline" id="stepTimeline">${stepsHtml || '<div style="color:var(--muted);font-size:13px;">无步骤日志</div>'}</div>
+      `;
+
+      // Bind video speed & step sync
+      const vid = document.getElementById("replayVideo");
+      if (vid) {
+        studio.querySelectorAll(".speed-btn[data-spd]").forEach(btn => {
+          btn.onclick = () => {
+            vid.playbackRate = parseFloat(btn.dataset.spd);
+            studio.querySelectorAll(".speed-btn[data-spd]").forEach(b => b.classList.remove("active"));
+            btn.classList.add("active");
+          };
+        });
+        studio.querySelectorAll(".step-card").forEach(card => {
+          card.onclick = () => {
+            const idx = parseInt(card.dataset.stepIdx, 10);
+            if (vid.duration && t.steps.length > 0) {
+              vid.currentTime = Math.min(vid.duration - 0.1, (idx / t.steps.length) * vid.duration);
+              vid.play().catch(() => {});
+            }
+            studio.querySelectorAll(".step-card").forEach(c => c.classList.remove("active"));
+            card.classList.add("active");
+          };
+        });
+      }
+    }
+
+    init().catch(err => {
+      document.getElementById("studio").innerHTML = `<div style="color:#f87171;">加载 data.json 失败: ${esc(err)}</div>`;
+    });
+  </script>
+</body>
+</html>
