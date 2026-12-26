@@ -1,0 +1,251 @@
+"""Unit tests for MiniSkydive Browser-CUA (AX-tree pruning, SoM, parser, LLM bridge, RUA Dual-Brain)."""
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from PIL import Image
+
+from skydive_agent.browser_cua.action_parser import parse_agent_response, sanitize_browsergym_action
+from skydive_agent.browser_cua.agent import BrowserCUAConfig, MiniSkydiveBrowserCUAAgent
+from skydive_agent.browser_cua.axtree_som import (
+    build_element_index,
+    extract_page_telemetry,
+    format_compact_axtree,
+    render_som_screenshot,
+)
+from skydive_agent.browser_cua.llm_bridge import BrowserCUAClient, LLMConfigSpec, LLMResponse, _is_direct_ip_or_local
+
+
+class _FakeLLMClient:
+    """Deterministic stub implementing `BrowserCUAClient.complete` for offline unit tests."""
+
+    def __init__(self, responses: list[str]):
+        self._responses = list(responses)
+        self.calls: list[dict[str, Any]] = []
+
+    def complete(self, messages: list[dict[str, Any]], **kwargs: Any) -> LLMResponse:
+        self.calls.append({"messages": messages, "kwargs": kwargs})
+        content = self._responses.pop(0) if self._responses else '{"action": "noop(500)"}'
+        return LLMResponse(content=content, elapsed_ms=12.5, prompt_tokens=100, completion_tokens=20, model="fake")
+
+    def close(self) -> None:
+        pass
+
+
+def test_action_sanitizer_and_parser() -> None:
+    # Unquoted numeric bid -> quoted string bid
+    assert sanitize_browsergym_action("click(42)") == "click('42')"
+    assert sanitize_browsergym_action("fill(15, 'neck pillow');") == "fill('15', 'neck pillow')"
+    assert sanitize_browsergym_action("drag_and_drop(10, 20)") == "drag_and_drop('10', '20')"
+    assert sanitize_browsergym_action("click(\u201c99\u201d)") == 'click("99")'
+
+    # Structured JSON turn
+    turn = parse_agent_response(
+        json.dumps(
+            {
+                "thought": "Found the search box.",
+                "memory": "Goal: order neck pillow",
+                "next_goal": "Type query",
+                "action": "fill(12, 'neck pillow')",
+            }
+        )
+    )
+    assert turn.parse_mode == "json"
+    assert turn.action == "fill('12', 'neck pillow')"
+    assert turn.memory == "Goal: order neck pillow"
+
+    # Markdown code block fallback
+    turn2 = parse_agent_response("Let's click Checkout now.\n```python\nclick('88')\n```")
+    assert turn2.parse_mode == "codeblock"
+    assert turn2.action == "click('88')"
+
+
+def test_compact_axtree_and_som_overlay() -> None:
+    raw_ax = "\n".join(
+        [
+            "RootWebArea 'Shop'",
+            "\t[1] generic ''",
+            "\t[10] textbox 'Search' value=''",
+            "\t[11] button 'Submit'",
+            "\t[12] button 'Below Fold Checkout'",
+            "\t[13] StaticText ''",
+        ]
+    )
+    extra_props = {
+        "1": {"visibility": 1.0, "bbox": [0, 0, 1280, 720], "clickable": False, "set_of_marks": False},
+        "10": {"visibility": 1.0, "bbox": [100, 40, 300, 36], "clickable": True, "set_of_marks": True},
+        "11": {"visibility": 1.0, "bbox": [420, 40, 90, 36], "clickable": True, "set_of_marks": True},
+        "12": {"visibility": 0.0, "bbox": [100, 1200, 180, 40], "clickable": True, "set_of_marks": False},
+    }
+    tel = extract_page_telemetry(
+        url="https://shop.example/",
+        open_pages_urls=["https://shop.example/", "https://shop.example/finish"],
+        active_page_index=[0],
+        focused_element_bid="10",
+        extra_element_properties=extra_props,
+        axtree_txt=raw_ax,
+    )
+    assert tel.visible_interactive == 2
+    assert tel.offscreen_below_count == 1
+    assert "1 interactive elements BELOW viewport" in tel.to_prompt_header()
+    assert "/finish" not in tel.to_prompt_header()
+
+    compact = format_compact_axtree(raw_ax, extra_props, include_center_coords=True)
+    assert "[10] textbox 'Search'" in compact
+    assert "@(250,58)" in compact
+    assert "[12] button 'Below Fold Checkout' [below]" in compact
+    assert "[1] generic ''" not in compact
+
+    idx = build_element_index(raw_ax, extra_props)
+    assert "[11] button 'Submit' @(465,58)" in idx
+
+    img = Image.new("RGB", (1280, 720), color=(245, 245, 245))
+    som_img = render_som_screenshot(img, extra_props)
+    assert som_img.size == (1280, 720)
+    # Drawn border/badge should modify pixel values near element 10
+    assert som_img.getpixel((100, 40)) != (245, 245, 245)
+
+
+def test_llm_bridge_proxy_bypass_and_payload_dialect() -> None:
+    assert _is_direct_ip_or_local("http://127.0.0.1:8088/v1") is True
+    assert _is_direct_ip_or_local("http://10.0.0.5:8000/v1") is True
+    assert _is_direct_ip_or_local("https://api.openai.com/v1") is False
+
+    spec_openai = LLMConfigSpec(base_url="http://127.0.0.1:8088/v1", api_token="tok", model="gpt-6.1-terra", reasoning_effort="low")
+    client = BrowserCUAClient(spec_openai)
+    try:
+        p = client.build_payload([{"role": "user", "content": "hi"}], json_mode=True)
+        assert p["reasoning_effort"] == "low"
+        assert "chat_template_kwargs" not in p
+        assert p["response_format"] == {"type": "json_object"}
+    finally:
+        client.close()
+
+    spec_ds = LLMConfigSpec(base_url="http://127.0.0.1:8088/v1", api_token="tok", model="deepseek-v4-flash", reasoning_effort="none")
+    client2 = BrowserCUAClient(spec_ds)
+    try:
+        p2 = client2.build_payload([{"role": "user", "content": "hi"}])
+        assert p2["chat_template_kwargs"] == {"enable_thinking": False}
+    finally:
+        client2.close()
+
+
+def test_rua_dual_brain_verifier_rejects_premature_finish_and_recovers() -> None:
+    s1 = _FakeLLMClient(
+        [
+            json.dumps(
+                {
+                    "thought": "Item is in cart, let's finish.",
+                    "memory": "Added pillow to cart",
+                    "next_goal": "Report completion",
+                    "action": "send_msg_to_user('Ordered pillow!')",
+                }
+            ),
+            json.dumps(
+                {
+                    "thought": "Order confirmation is now visible!",
+                    "memory": "Order #999 confirmed",
+                    "next_goal": "Finish",
+                    "action": "send_msg_to_user('Your neck pillow order #999 is placed.')",
+                }
+            ),
+        ]
+    )
+    s2 = _FakeLLMClient(
+        [
+            json.dumps(
+                {
+                    "approved": False,
+                    "reason": "Item is still in cart; Place Order button was never clicked.",
+                    "missing_steps": "Click Place Order button [55].",
+                    "override_action": "click('55')",
+                }
+            ),
+            json.dumps(
+                {
+                    "approved": True,
+                    "reason": "Order confirmation page verified.",
+                    "missing_steps": "",
+                    "override_action": "",
+                }
+            ),
+        ]
+    )
+    cfg = BrowserCUAConfig(
+        arch="rua_dual_brain",
+        use_compact_axtree=True,
+        use_structured_memory=True,
+        use_s2_verifier=True,
+        use_screenshot=False,
+    )
+    agent = MiniSkydiveBrowserCUAAgent(cfg, s1_client=s1, s2_client=s2)  # type: ignore[arg-type]
+
+    obs_cart = {
+        "task_id": "test-1",
+        "goal_object": [{"type": "text", "text": "Order a neck pillow"}],
+        "url": "https://shop.example/cart",
+        "axtree_txt": "RootWebArea 'Cart'\n\t[55] button 'Place Order'",
+        "extra_element_properties": {"55": {"visibility": 1.0, "bbox": [10, 10, 100, 30], "clickable": True, "set_of_marks": True}},
+        "last_action_error": "",
+    }
+    act1, info1 = agent.act(obs_cart)
+    assert act1 == "click('55')"
+    assert info1["brain"] == "S2_verify_reject"
+    assert agent.verifier_rejections == 1
+
+    obs_confirmed = {
+        **obs_cart,
+        "url": "https://shop.example/orders/999",
+        "axtree_txt": "RootWebArea 'Order Confirmed'\n\tStaticText 'Thank you! Order #999 placed.'",
+    }
+    act2, info2 = agent.act(obs_confirmed)
+    assert act2.startswith("send_msg_to_user(")
+    assert "APPROVED" in info2["s2_verdict"]
+
+
+def test_rua_dual_brain_stagnation_escalates_to_s2() -> None:
+    s1 = _FakeLLMClient(
+        [
+            json.dumps({"thought": "step1", "memory": "m1", "next_goal": "g1", "action": "click('10')"}),
+            json.dumps({"thought": "step2", "memory": "m1", "next_goal": "g1", "action": "click('10')"}),
+        ]
+    )
+    s2 = _FakeLLMClient(
+        [
+            json.dumps(
+                {
+                    "thought": "Stuck on bid 10, try coordinate click.",
+                    "memory": "m1",
+                    "next_goal": "Coordinate fallback",
+                    "action": "mouse_click(250, 58)",
+                }
+            )
+        ]
+    )
+    cfg = BrowserCUAConfig(
+        arch="rua_dual_brain",
+        use_compact_axtree=True,
+        use_structured_memory=True,
+        use_stagnation_recovery=True,
+        stagnation_threshold=2,
+        use_screenshot=False,
+    )
+    agent = MiniSkydiveBrowserCUAAgent(cfg, s1_client=s1, s2_client=s2)  # type: ignore[arg-type]
+
+    same_obs = {
+        "task_id": "test-stag",
+        "goal_object": [{"type": "text", "text": "Submit form"}],
+        "url": "https://form.example/",
+        "axtree_txt": "RootWebArea 'Form'\n\t[10] button 'Submit'",
+        "extra_element_properties": {"10": {"visibility": 1.0, "bbox": [200, 40, 100, 36], "clickable": True, "set_of_marks": True}},
+        "last_action_error": "",
+    }
+    a1, i1 = agent.act(same_obs)
+    assert i1["brain"] == "S1"
+    a2, i2 = agent.act(same_obs)  # streak=1
+    assert i2["brain"] == "S1"
+    a3, i3 = agent.act(same_obs)  # streak=2 -> S2 recovery!
+    assert i3["brain"] == "S2_recover"
+    assert a3 == "mouse_click(250, 58)"
+    assert agent.s2_calls == 1

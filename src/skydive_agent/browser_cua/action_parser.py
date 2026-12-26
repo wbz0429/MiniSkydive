@@ -1,0 +1,258 @@
+"""Robust BrowserGym action parser, validator, and syntax sanitizer."""
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+
+ALLOWED_ACTIONS = frozenset(
+    {
+        "noop",
+        "send_msg_to_user",
+        "scroll",
+        "fill",
+        "select_option",
+        "click",
+        "dblclick",
+        "hover",
+        "press",
+        "focus",
+        "clear",
+        "drag_and_drop",
+        "upload_file",
+        "report_infeasible",
+        "mouse_move",
+        "mouse_up",
+        "mouse_down",
+        "mouse_click",
+        "mouse_dblclick",
+        "mouse_drag_and_drop",
+        "mouse_upload_file",
+        "keyboard_down",
+        "keyboard_up",
+        "keyboard_press",
+        "keyboard_type",
+        "keyboard_insert_text",
+        "go_back",
+        "go_forward",
+        "goto",
+        "tab_close",
+        "tab_focus",
+        "new_tab",
+    }
+)
+
+# Actions whose first argument must be a string bid (quoted)
+_BID_FIRST_ARG_ACTIONS = frozenset(
+    {
+        "click",
+        "dblclick",
+        "hover",
+        "focus",
+        "clear",
+        "fill",
+        "select_option",
+        "press",
+        "drag_and_drop",
+        "upload_file",
+    }
+)
+
+_ACTION_CALL_RE = re.compile(
+    r"\b(" + "|".join(sorted(ALLOWED_ACTIONS, key=len, reverse=True)) + r")\s*\(",
+)
+
+_CODE_BLOCK_RE = re.compile(r"```(?:python|action|json|text)?\s*(.*?)```", re.DOTALL)
+
+
+@dataclass
+class ParsedAgentTurn:
+    """Structured output parsed from a single LLM turn."""
+
+    action: str
+    thought: str = ""
+    memory: str = ""
+    next_goal: str = ""
+    raw_text: str = ""
+    parse_mode: str = "fallback"
+    warnings: list[str] = field(default_factory=list)
+
+
+def _extract_balanced_call(text: str, start_idx: int) -> str | None:
+    """Extract a balanced `func(...)` call starting at `start_idx`, respecting quoted strings."""
+    open_idx = text.find("(", start_idx)
+    if open_idx == -1:
+        return None
+    depth = 0
+    in_quote: str | None = None
+    escaped = False
+    for idx in range(open_idx, len(text)):
+        ch = text[idx]
+        if in_quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+        else:
+            if ch in ("'", '"'):
+                in_quote = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return text[start_idx : idx + 1].strip()
+    return None
+
+
+def _replace_smart_quotes(s: str) -> str:
+    return (
+        s.replace("\u201c", '"')
+        .replace("\u201d", '"')
+        .replace("\u2018", "'")
+        .replace("\u2019", "'")
+    )
+
+
+def sanitize_browsergym_action(action_str: str) -> str:
+    """Fix common VLM syntax glitches so BrowserGym's AST parser accepts the action cleanly."""
+    s = _replace_smart_quotes((action_str or "").strip())
+    # Strip wrapping backticks or markdown quotes
+    s = s.strip("`").strip()
+    if s.endswith(";"):
+        s = s[:-1].strip()
+
+    # Extract balanced call if extra trailing prose was attached
+    m = _ACTION_CALL_RE.search(s)
+    if not m:
+        return "noop(500)"
+    call = _extract_balanced_call(s, m.start())
+    if not call:
+        return "noop(500)"
+
+    func_name = m.group(1)
+    inner_start = call.find("(") + 1
+    inner = call[inner_start:-1].strip()
+
+    # Fix unquoted numeric/alphanumeric first bid arg: e.g. click(42) -> click('42')
+    if func_name in _BID_FIRST_ARG_ACTIONS and inner:
+        # Match bare first arg before comma or end: e.g. 123 or a12
+        bare_m = re.match(r"^([a-zA-Z0-9_-]+)\s*(,.*)?$", inner, re.DOTALL)
+        if bare_m and not bare_m.group(1) in ("True", "False", "None") and "=" not in bare_m.group(1):
+            rest = bare_m.group(2) or ""
+            call = f"{func_name}({bare_m.group(1)!r}{rest})"
+
+    # Fix drag_and_drop(12, 34) -> drag_and_drop('12', '34')
+    if func_name == "drag_and_drop":
+        dd_m = re.match(r"^drag_and_drop\(\s*(['\"]?[a-zA-Z0-9_-]+['\"]?)\s*,\s*([a-zA-Z0-9_-]+)\s*\)$", call)
+        if dd_m:
+            a1 = dd_m.group(1).strip("'\"")
+            a2 = dd_m.group(2).strip("'\"")
+            call = f"drag_and_drop({a1!r}, {a2!r})"
+
+    # Sanitize raw unescaped newlines inside send_msg_to_user("...")
+    if func_name == "send_msg_to_user":
+        inner_msg = call[len("send_msg_to_user(") : -1].strip()
+        if (inner_msg.startswith('"') and inner_msg.endswith('"')) or (
+            inner_msg.startswith("'") and inner_msg.endswith("'")
+        ):
+            raw_body = inner_msg[1:-1]
+            # Collapse literal newlines into \n so single-line python parser never chokes
+            if "\n" in raw_body:
+                raw_body = raw_body.replace("\\n", "\n")
+                call = f"send_msg_to_user({raw_body!r})"
+
+    return call
+
+
+def _try_parse_json_object(text: str) -> dict | None:
+    cleaned = (text or "").strip()
+    # Try direct JSON first
+    if cleaned.startswith("{"):
+        try:
+            obj = json.loads(cleaned)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+    # Try inside fenced code block
+    for m in _CODE_BLOCK_RE.finditer(cleaned):
+        blk = m.group(1).strip()
+        if blk.startswith("{"):
+            try:
+                obj = json.loads(blk)
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError:
+                pass
+    # Fallback: locate outermost {...}
+    first = cleaned.find("{")
+    last = cleaned.rfind("}")
+    if first != -1 and last > first:
+        try:
+            obj = json.loads(cleaned[first : last + 1])
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+    return None
+
+
+def parse_agent_response(raw_text: str) -> ParsedAgentTurn:
+    """Parse structured JSON or markdown/inline BrowserGym action from LLM output."""
+    text = (raw_text or "").strip()
+    if not text:
+        return ParsedAgentTurn(action="noop(500)", raw_text="", parse_mode="empty", warnings=["empty model response"])
+
+    # 1. Try structured JSON turn: {"thought": ..., "memory": ..., "next_goal": ..., "action": "..."}
+    obj = _try_parse_json_object(text)
+    if obj and isinstance(obj.get("action"), str) and obj["action"].strip():
+        action = sanitize_browsergym_action(obj["action"])
+        return ParsedAgentTurn(
+            action=action,
+            thought=str(obj.get("thought") or obj.get("evaluation") or "").strip(),
+            memory=str(obj.get("memory") or "").strip(),
+            next_goal=str(obj.get("next_goal") or obj.get("plan") or "").strip(),
+            raw_text=text,
+            parse_mode="json",
+        )
+
+    # 2. Try fenced code blocks (prefer last block containing a valid BrowserGym action)
+    matches_in_blocks: list[str] = []
+    for bm in _CODE_BLOCK_RE.finditer(text):
+        blk = bm.group(1).strip()
+        for am in _ACTION_CALL_RE.finditer(blk):
+            call = _extract_balanced_call(blk, am.start())
+            if call:
+                matches_in_blocks.append(call)
+    if matches_in_blocks:
+        return ParsedAgentTurn(
+            action=sanitize_browsergym_action(matches_in_blocks[-1]),
+            thought=text[:400],
+            raw_text=text,
+            parse_mode="codeblock",
+        )
+
+    # 3. Try inline action call anywhere in text (prefer last occurrence)
+    inline_calls: list[str] = []
+    for am in _ACTION_CALL_RE.finditer(text):
+        call = _extract_balanced_call(text, am.start())
+        if call:
+            inline_calls.append(call)
+    if inline_calls:
+        return ParsedAgentTurn(
+            action=sanitize_browsergym_action(inline_calls[-1]),
+            thought=text[:400],
+            raw_text=text,
+            parse_mode="inline",
+        )
+
+    return ParsedAgentTurn(
+        action="noop(500)",
+        thought=text[:400],
+        raw_text=text,
+        parse_mode="fallback",
+        warnings=["no valid BrowserGym action found in output"],
+    )

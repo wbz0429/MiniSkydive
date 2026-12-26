@@ -1,5 +1,6 @@
 # Python / virtualenvs
 .venv/
+.venv-real/
 venv/
 __pycache__/
 *.py[cod]
@@ -17,6 +18,8 @@ app/build/
 # Runtime logs, recordings & session history
 runs/
 autoresearch/logs/
+autoresearch_real/logs/
+autoresearch_real/results/
 *.log
 .env
 .env.local

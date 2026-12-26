@@ -1,0 +1,610 @@
+"""MiniSkydive Browser-CUA Agent Engine (Baseline + RUA Dual-Brain Architecture).
+
+Decoupled from `agisdk` at the core engine level so it runs and unit-tests cleanly
+inside MiniSkydive's core `.venv`, while providing `create_real_agent_args()` for
+seamless integration with `agisdk.REAL.harness`.
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .action_parser import ParsedAgentTurn, parse_agent_response
+from .axtree_som import (
+    build_element_index,
+    extract_page_telemetry,
+    format_compact_axtree,
+    image_to_data_url,
+    render_som_screenshot,
+)
+from .llm_bridge import BrowserCUAClient, LLMConfigSpec, load_maas_credentials
+
+BASIC_ACTION_DOCS = """Available actions (emit exactly ONE valid Python-style call):
+- click(bid: str) — click element by bid, e.g. click('42')
+- fill(bid: str, value: str) — clear and type text into an input/textarea, e.g. fill('15', 'laptop')
+- select_option(bid: str, options: str) — select dropdown option by label or value, e.g. select_option('23', 'Price: Low to High')
+- press(bid: str, key_comb: str) — press key on element, e.g. press('15', 'Enter')
+- clear(bid: str) — clear input field
+- hover(bid: str) — hover mouse over element
+- scroll(delta_x: float, delta_y: float) — scroll viewport (positive delta_y scrolls down, e.g. scroll(0, 500); negative scrolls up)
+- noop(wait_ms: float = 1000) — wait for loading/animations
+- send_msg_to_user(text: str) — FINISH task and send final response to user
+- report_infeasible(reason: str) — report if task is truly impossible"""
+
+EXTENDED_ACTION_DOCS = BASIC_ACTION_DOCS + """
+- dblclick(bid: str) — double-click element
+- focus(bid: str) — focus an element
+- drag_and_drop(from_bid: str, to_bid: str) — drag element to target
+- mouse_click(x: float, y: float) — click exact viewport pixel coordinates @(x,y) when bid click fails or element has no bid
+- keyboard_press(key: str) — press key globally (e.g. 'Enter', 'Escape', 'Tab', 'ArrowDown', 'Backspace')
+- keyboard_type(text: str) — type text into currently focused control (useful for custom comboboxes/date inputs)
+- go_back() — browser Back button
+- go_forward() — browser Forward button
+- goto(url: str) — navigate directly to URL
+- tab_focus(index: int) — switch browser tab"""
+
+
+@dataclass
+class BrowserCUAConfig:
+    """Feature-flagged architecture configuration for clean AutoResearch ablations."""
+
+    arch: str = "baseline"  # "baseline" | "rua_dual_brain"
+    s1_model: str = "deepseek-v4-flash"
+    s1_reasoning_effort: str = "none"
+    s2_model: str = "gpt-6.1-terra"
+    s2_reasoning_effort: str = "low"
+    base_url: str = ""
+    api_token: str = ""
+    temperature: float = 0.1
+    max_tokens: int = 1200
+    timeout_s: float = 75.0
+
+    # Observation / Grounding flags
+    use_screenshot: bool = True
+    use_axtree: bool = True
+    use_compact_axtree: bool = False
+    axtree_max_chars: int = 14000
+    use_som: bool = False
+    use_element_index: bool = False
+    include_center_coords: bool = False
+    screenshot_max_width: int = 1280
+    screenshot_quality: int = 82
+
+    # Action space & RUA Dual-Brain flags
+    use_extended_actions: bool = False
+    use_structured_memory: bool = False
+    use_stagnation_recovery: bool = False
+    stagnation_threshold: int = 2
+    use_s2_verifier: bool = False
+    max_verifier_rejections: int = 2
+    use_s2_initial_plan: bool = False
+    history_window: int = 12
+    trace_dir: str = ""
+
+
+@dataclass
+class StepTrace:
+    step: int
+    url: str
+    action: str
+    thought: str = ""
+    memory: str = ""
+    next_goal: str = ""
+    last_action_error: str = ""
+    parse_mode: str = ""
+    brain: str = "S1"
+    s2_verdict: str = ""
+    stagnation_count: int = 0
+    elapsed_ms: float = 0.0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    axtree_chars: int = 0
+
+
+def extract_goal_text(obs: dict[str, Any]) -> str:
+    goal_obj = obs.get("goal_object")
+    if isinstance(goal_obj, list):
+        parts = []
+        for item in goal_obj:
+            if isinstance(item, dict) and item.get("type") == "text":
+                parts.append(str(item.get("text", "")))
+            elif isinstance(item, str):
+                parts.append(item)
+        joined = "\n".join(p.strip() for p in parts if p and p.strip())
+        if joined:
+            return joined
+    if isinstance(obs.get("goal"), str) and obs["goal"].strip():
+        return obs["goal"].strip()
+    return str(goal_obj or "")
+
+
+class MiniSkydiveBrowserCUAAgent:
+    """Core browser CUA agent supporting Baseline and RUA Dual-Brain modes."""
+
+    def __init__(
+        self,
+        cfg: BrowserCUAConfig,
+        *,
+        s1_client: BrowserCUAClient | None = None,
+        s2_client: BrowserCUAClient | None = None,
+    ):
+        self.cfg = cfg
+        base_url, token, default_model = load_maas_credentials()
+        resolved_url = cfg.base_url or base_url
+        resolved_token = cfg.api_token or token
+
+        self._s1 = s1_client or BrowserCUAClient(
+            LLMConfigSpec(
+                base_url=resolved_url,
+                api_token=resolved_token,
+                model=cfg.s1_model or default_model,
+                reasoning_effort=cfg.s1_reasoning_effort,
+                temperature=cfg.temperature,
+                max_tokens=cfg.max_tokens,
+                timeout_s=cfg.timeout_s,
+            )
+        )
+        self._s2 = s2_client or BrowserCUAClient(
+            LLMConfigSpec(
+                base_url=resolved_url,
+                api_token=resolved_token,
+                model=cfg.s2_model or cfg.s1_model or default_model,
+                reasoning_effort=cfg.s2_reasoning_effort,
+                temperature=0.1,
+                max_tokens=max(cfg.max_tokens, 1600),
+                timeout_s=max(cfg.timeout_s, 90.0),
+            )
+        )
+        self.reset()
+
+    def reset(self) -> None:
+        self.step_count: int = 0
+        self.traces: list[StepTrace] = []
+        self.working_memory: str = ""
+        self.strategic_plan: str = ""
+        self.last_fingerprint: str = ""
+        self.stagnation_streak: int = 0
+        self.verifier_rejections: int = 0
+        self.last_verifier_feedback: str = ""
+        self.total_prompt_tokens: int = 0
+        self.total_completion_tokens: int = 0
+        self.s2_calls: int = 0
+        self.task_id: str = ""
+        self.goal_text: str = ""
+
+    def close(self) -> None:
+        self._save_trace_if_configured()
+        self._s1.close()
+        if self._s2 is not self._s1:
+            self._s2.close()
+
+    def _save_trace_if_configured(self) -> None:
+        if not self.cfg.trace_dir or not self.traces:
+            return
+        try:
+            out_dir = Path(self.cfg.trace_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            safe_id = (self.task_id or f"task_{int(time.time())}").replace("/", "_")
+            payload = {
+                "task_id": self.task_id,
+                "goal": self.goal_text,
+                "arch": self.cfg.arch,
+                "s1_model": self.cfg.s1_model,
+                "s2_model": self.cfg.s2_model,
+                "total_steps": len(self.traces),
+                "s2_calls": self.s2_calls,
+                "total_prompt_tokens": self.total_prompt_tokens,
+                "total_completion_tokens": self.total_completion_tokens,
+                "final_memory": self.working_memory,
+                "steps": [dataclasses.asdict(t) for t in self.traces],
+            }
+            (out_dir / f"{safe_id}.json").write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    def _prepare_observation(self, obs: dict[str, Any]) -> tuple[str, str | None, str, str]:
+        """Return `(axtree_str, image_data_url, telemetry_header, fingerprint)`."""
+        url = str(obs.get("url") or "")
+        raw_ax = str(obs.get("axtree_txt") or "")
+        ep = obs.get("extra_element_properties") or {}
+        focused = obs.get("focused_element_bid")
+
+        telemetry = extract_page_telemetry(
+            url=url,
+            open_pages_urls=obs.get("open_pages_urls"),
+            active_page_index=obs.get("active_page_index", 0),
+            focused_element_bid=focused,
+            extra_element_properties=ep,
+            axtree_txt=raw_ax,
+        )
+
+        if self.cfg.use_compact_axtree:
+            ax_str = format_compact_axtree(
+                raw_ax,
+                ep,
+                max_chars=self.cfg.axtree_max_chars,
+                include_center_coords=self.cfg.include_center_coords,
+            )
+        else:
+            # Simple baseline truncation
+            ax_str = raw_ax[: self.cfg.axtree_max_chars]
+            if len(raw_ax) > self.cfg.axtree_max_chars:
+                ax_str += "\n... [truncated]"
+
+        if self.cfg.use_element_index and ep:
+            elem_idx = build_element_index(raw_ax, ep, max_items=75)
+            if elem_idx:
+                ax_str = f"# Visible Interactive Controls (bid & center coords)\n{elem_idx}\n\n# Accessibility Tree\n{ax_str}"
+
+        img_url: str | None = None
+        if self.cfg.use_screenshot and obs.get("screenshot") is not None:
+            shot = obs["screenshot"]
+            if self.cfg.use_som and ep:
+                shot = render_som_screenshot(shot, ep)
+            img_url = image_to_data_url(
+                shot,
+                max_width=self.cfg.screenshot_max_width,
+                quality=self.cfg.screenshot_quality,
+            )
+
+        return ax_str, img_url, telemetry.to_prompt_header(), telemetry.fingerprint
+
+    def _format_history(self) -> str:
+        if not self.traces:
+            return "(no previous actions yet)"
+        recent = self.traces[-self.cfg.history_window :]
+        lines = []
+        for tr in recent:
+            err_note = f" | ERR: {tr.last_action_error[:120]}" if tr.last_action_error else ""
+            goal_note = f" ({tr.next_goal[:80]})" if tr.next_goal else ""
+            lines.append(f"Step {tr.step} [{tr.brain}]: {tr.action}{goal_note}{err_note}")
+        return "\n".join(lines)
+
+    def _build_baseline_messages(
+        self,
+        goal: str,
+        url: str,
+        ax_str: str,
+        img_url: str | None,
+        last_error: str,
+    ) -> list[dict[str, Any]]:
+        action_docs = EXTENDED_ACTION_DOCS if self.cfg.use_extended_actions else BASIC_ACTION_DOCS
+        sys_prompt = (
+            "You are a web browser assistant. Review the user's goal, the current page accessibility tree, "
+            "and screenshot, then output your next single browser action inside a fenced code block like:\n"
+            "```click('12')```\n"
+            "Only call send_msg_to_user('...') once the entire task is genuinely completed.\n\n"
+            + action_docs
+        )
+        user_parts: list[dict[str, Any]] = [
+            {
+                "type": "text",
+                "text": (
+                    f"# Goal\n{goal}\n\n"
+                    f"# Current URL\n{url}\n\n"
+                    f"# Past Actions\n{self._format_history()}\n"
+                    + (f"\n# Last Action Error\n{last_error}\n" if last_error else "")
+                    + f"\n# Accessibility Tree\n{ax_str}\n\n"
+                    "Think briefly and output ONE valid action inside ```...```."
+                ),
+            }
+        ]
+        if img_url:
+            user_parts.append({"type": "image_url", "image_url": {"url": img_url, "detail": "auto"}})
+        return [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_parts},
+        ]
+
+    def _build_rua_messages(
+        self,
+        goal: str,
+        telemetry_header: str,
+        ax_str: str,
+        img_url: str | None,
+        last_error: str,
+        *,
+        is_stagnant: bool = False,
+        verifier_feedback: str = "",
+    ) -> list[dict[str, Any]]:
+        action_docs = EXTENDED_ACTION_DOCS if self.cfg.use_extended_actions else BASIC_ACTION_DOCS
+        som_note = (
+            "The screenshot has color-coded Set-of-Mark `[bid]` badges matching the bids in the Accessibility Tree. "
+            if self.cfg.use_som
+            else ""
+        )
+        sys_prompt = f"""You are MiniSkydive RUA Browser-CUA, an expert autonomous web agent operating a real browser.
+{som_note}
+# Critical Web Execution Rules
+1. Satisfy EVERY single constraint in the user's goal (exact item/variant/quantity, dates, times, recipients, price limits, filters, sorting, form fields, and final confirmation).
+2. NEVER stop halfway! For transactional tasks (ordering, booking, sending email/message, creating calendar events, posting jobs, submitting forms, cancelling/modifying orders), you MUST complete the final submit/confirm/place-order/send button AND verify the confirmation state on screen before calling `send_msg_to_user(...)`.
+3. For dropdowns/autocomplete inputs (locations, restaurants, dates, recipients): after typing into an input with `fill`, check if a suggestion list appeared and CLICK the matching suggestion or press `Enter` — do not assume raw text was committed.
+4. For scrolling: if an item, button, or section is not visible in the current viewport, use `scroll(0, 550)` (or `scroll(0, -550)` to go back up) rather than guessing hidden bids.
+5. Maintain accurate persistent `memory`: record all verified facts, names, prices, dates, IDs, and completed vs remaining sub-steps so nothing is forgotten across pages.
+6. If a `click(bid)` failed or had no visual effect, try an alternative path: click its parent/inner element, use `mouse_click(x, y)` on its `@(x,y)` center coordinate, press `Escape` to dismiss an overlay, or scroll it into view.
+
+{action_docs}
+
+# Output Format (STRICT JSON ONLY)
+Return a single JSON object with keys:
+- "thought": concise analysis of current page state vs goal requirements (1-3 sentences)
+- "memory": updated persistent scratchpad of verified facts & completed/remaining sub-steps (keep concise, <= 600 chars)
+- "next_goal": immediate purpose of this action (<= 100 chars)
+- "action": exactly ONE valid BrowserGym action string (e.g. "click('42')" or "fill('18', 'neck pillow')")"""
+
+        advisory_blocks: list[str] = []
+        if self.strategic_plan:
+            advisory_blocks.append(f"# System-2 Strategic Plan\n{self.strategic_plan}")
+        if self.working_memory:
+            advisory_blocks.append(f"# Persistent Working Memory\n{self.working_memory}")
+        if last_error:
+            advisory_blocks.append(f"# Last Action Error (MUST FIX)\n{last_error}")
+        if is_stagnant:
+            advisory_blocks.append(
+                f"# STAGNATION ALERT ({self.stagnation_streak} consecutive steps with NO page change!)\n"
+                "Your previous action had ZERO effect on the page. DO NOT repeat the same action/bid! "
+                "Instead: try clicking the element's @(x,y) coordinate via mouse_click(x, y), scroll to reveal the control, "
+                "press keyboard_press('Enter') or keyboard_press('Escape'), or choose a different UI control."
+            )
+        if verifier_feedback:
+            advisory_blocks.append(
+                f"# SYSTEM-2 VERIFIER REJECTED EARLY FINISH (MUST COMPLETE)\n{verifier_feedback}"
+            )
+
+        advisory_text = ("\n\n" + "\n\n".join(advisory_blocks)) if advisory_blocks else ""
+        user_text = (
+            f"# Goal\n{goal}\n\n"
+            f"# Browser State (Step {self.step_count})\n{telemetry_header}"
+            f"{advisory_text}\n\n"
+            f"# Action History\n{self._format_history()}\n\n"
+            f"# Page Elements & Accessibility Tree\n{ax_str}\n\n"
+            "Return ONLY the JSON object with thought, memory, next_goal, and action."
+        )
+        user_parts: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
+        if img_url:
+            user_parts.append({"type": "image_url", "image_url": {"url": img_url, "detail": "auto"}})
+
+        return [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_parts},
+        ]
+
+    def _run_s2_initial_plan(self, goal: str, telemetry_header: str, ax_str: str, img_url: str | None) -> str:
+        """Optional System-2 step-1 decomposition for complex multi-constraint goals."""
+        self.s2_calls += 1
+        sys_prompt = (
+            "You are System-2 Strategic Planner for a web agent. Decompose the user's goal into a crisp, "
+            "numbered checklist (3-6 concrete steps) listing every exact constraint (names, dates, quantities, "
+            "filters, confirmation/submit requirements) that MUST be satisfied. Be concise (<= 160 words)."
+        )
+        user_parts: list[dict[str, Any]] = [
+            {
+                "type": "text",
+                "text": (
+                    f"# Goal\n{goal}\n\n"
+                    f"# Initial Browser State\n{telemetry_header}\n\n"
+                    f"# Initial Page Preview\n{ax_str[:5000]}\n\n"
+                    "Produce the concise execution checklist."
+                ),
+            }
+        ]
+        if img_url:
+            user_parts.append({"type": "image_url", "image_url": {"url": img_url, "detail": "low"}})
+        try:
+            resp = self._s2.complete(
+                [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_parts}],
+                max_tokens=450,
+            )
+            self.total_prompt_tokens += resp.prompt_tokens
+            self.total_completion_tokens += resp.completion_tokens
+            return resp.content.strip()[:800]
+        except Exception:
+            return ""
+
+    def _run_s2_pre_finish_verifier(
+        self,
+        *,
+        goal: str,
+        proposed_action: str,
+        telemetry_header: str,
+        ax_str: str,
+        img_url: str | None,
+    ) -> tuple[bool, str, str | None]:
+        """System-2 strict gate before `send_msg_to_user` terminates the episode.
+
+        Returns `(approved, feedback, optional_override_action)`.
+        """
+        self.s2_calls += 1
+        action_docs = EXTENDED_ACTION_DOCS if self.cfg.use_extended_actions else BASIC_ACTION_DOCS
+        sys_prompt = f"""You are System-2 Strict Completion Verifier for a browser agent.
+The fast agent wants to FINISH the task by executing:
+`{proposed_action}`
+
+Audit EVERY SINGLE requirement of the User Goal against the actual current page screenshot, Accessibility Tree, and Action History:
+1. For transactional goals (ordering, booking, messaging, emailing, scheduling, updating profile/settings, posting/applying, cancelling): did the agent ACTUALLY click the final Submit/Confirm/Send/Place Order/Save button AND does the current page show confirmation/saved state (NOT still on cart, checkout form, draft modal, or review screen)?
+2. Are ALL explicit constraints satisfied (exact item/restaurant/recipient/date/time/quantity/filter/address/price limit)?
+3. For question-answering / info-extraction goals: does the proposed `send_msg_to_user` text accurately and completely answer the question based on verified on-screen facts?
+
+{action_docs}
+
+Return STRICT JSON ONLY:
+{{
+  "approved": true or false,
+  "reason": "1-2 sentence audit verdict",
+  "missing_steps": "if approved is false, exact remaining action(s) needed; else empty string",
+  "override_action": "if approved is false, provide the immediate next valid BrowserGym action to fix/complete it; if approved is true, you may optionally refine send_msg_to_user(...) or leave empty string"
+}}"""
+        user_parts: list[dict[str, Any]] = [
+            {
+                "type": "text",
+                "text": (
+                    f"# User Goal\n{goal}\n\n"
+                    f"# Proposed Final Action\n{proposed_action}\n\n"
+                    f"# Working Memory\n{self.working_memory or '(none)'}\n\n"
+                    f"# Action History\n{self._format_history()}\n\n"
+                    f"# Current Browser State\n{telemetry_header}\n\n"
+                    f"# Current Page AX-Tree\n{ax_str[:10000]}\n\n"
+                    "Audit strictly and return JSON."
+                ),
+            }
+        ]
+        if img_url:
+            user_parts.append({"type": "image_url", "image_url": {"url": img_url, "detail": "auto"}})
+
+        try:
+            resp = self._s2.complete(
+                [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_parts}],
+                json_mode=True,
+                max_tokens=700,
+            )
+            self.total_prompt_tokens += resp.prompt_tokens
+            self.total_completion_tokens += resp.completion_tokens
+            parsed = json.loads(resp.content)
+            approved = bool(parsed.get("approved", True))
+            reason = str(parsed.get("reason", "")).strip()
+            missing = str(parsed.get("missing_steps", "")).strip()
+            override = str(parsed.get("override_action", "")).strip()
+            if override:
+                override_turn = parse_agent_response(override)
+                override_clean = override_turn.action if override_turn.parse_mode != "fallback" else None
+            else:
+                override_clean = None
+            feedback = f"{reason} {missing}".strip()
+            return approved, feedback, override_clean
+        except Exception:
+            # Never block completion on verifier parsing failure
+            return True, "verifier_fallback_approve", None
+
+    def act(self, obs: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        """Process one BrowserGym observation and return `(action_str, info_dict)`."""
+        self.step_count += 1
+        if not self.task_id:
+            self.task_id = str(obs.get("task_id") or "")
+        if not self.goal_text:
+            self.goal_text = extract_goal_text(obs)
+
+        url = str(obs.get("url") or "")
+        last_error = str(obs.get("last_action_error") or "").strip()
+
+        ax_str, img_url, telemetry_header, fingerprint = self._prepare_observation(obs)
+
+        # Update stagnation tracker
+        if self.step_count > 1 and fingerprint == self.last_fingerprint:
+            self.stagnation_streak += 1
+        else:
+            self.stagnation_streak = 0
+        self.last_fingerprint = fingerprint
+
+        # Optional Step-1 S2 Strategic Plan
+        if self.cfg.arch == "rua_dual_brain" and self.cfg.use_s2_initial_plan and self.step_count == 1:
+            self.strategic_plan = self._run_s2_initial_plan(self.goal_text, telemetry_header, ax_str, img_url)
+
+        is_stagnant = self.cfg.use_stagnation_recovery and (
+            self.stagnation_streak >= self.cfg.stagnation_threshold or bool(last_error)
+        )
+
+        # Choose Brain: S2 takes over on stagnation recovery if distinct S2 is configured
+        use_s2_for_step = (
+            self.cfg.arch == "rua_dual_brain"
+            and self.cfg.use_stagnation_recovery
+            and self.stagnation_streak >= self.cfg.stagnation_threshold
+        )
+        active_client = self._s2 if use_s2_for_step else self._s1
+        brain_label = "S2_recover" if use_s2_for_step else "S1"
+        if use_s2_for_step:
+            self.s2_calls += 1
+
+        if self.cfg.arch == "baseline":
+            messages = self._build_baseline_messages(self.goal_text, url, ax_str, img_url, last_error)
+            json_mode = False
+        else:
+            messages = self._build_rua_messages(
+                self.goal_text,
+                telemetry_header,
+                ax_str,
+                img_url,
+                last_error,
+                is_stagnant=is_stagnant,
+                verifier_feedback=self.last_verifier_feedback,
+            )
+            self.last_verifier_feedback = ""
+            json_mode = self.cfg.use_structured_memory
+
+        resp = active_client.complete(messages, json_mode=json_mode)
+        self.total_prompt_tokens += resp.prompt_tokens
+        self.total_completion_tokens += resp.completion_tokens
+
+        turn: ParsedAgentTurn = parse_agent_response(resp.content)
+        if turn.memory:
+            self.working_memory = turn.memory[:1000]
+
+        action = turn.action
+        s2_verdict = ""
+
+        # System-2 Pre-Completion Strict Verifier Gate
+        if (
+            self.cfg.arch == "rua_dual_brain"
+            and self.cfg.use_s2_verifier
+            and action.startswith("send_msg_to_user(")
+            and self.verifier_rejections < self.cfg.max_verifier_rejections
+        ):
+            approved, feedback, override_action = self._run_s2_pre_finish_verifier(
+                goal=self.goal_text,
+                proposed_action=action,
+                telemetry_header=telemetry_header,
+                ax_str=ax_str,
+                img_url=img_url,
+            )
+            if not approved:
+                self.verifier_rejections += 1
+                self.last_verifier_feedback = feedback
+                s2_verdict = f"REJECTED: {feedback[:160]}"
+                brain_label = "S2_verify_reject"
+                if override_action and not override_action.startswith("send_msg_to_user("):
+                    action = override_action
+                else:
+                    action = "noop(300)"
+            else:
+                s2_verdict = f"APPROVED: {feedback[:120]}"
+                if override_action and override_action.startswith("send_msg_to_user("):
+                    action = override_action
+
+        trace = StepTrace(
+            step=self.step_count,
+            url=url,
+            action=action,
+            thought=turn.thought[:500],
+            memory=self.working_memory[:500],
+            next_goal=turn.next_goal[:160],
+            last_action_error=last_error[:300],
+            parse_mode=turn.parse_mode,
+            brain=brain_label,
+            s2_verdict=s2_verdict,
+            stagnation_count=self.stagnation_streak,
+            elapsed_ms=round(resp.elapsed_ms, 1),
+            prompt_tokens=resp.prompt_tokens,
+            completion_tokens=resp.completion_tokens,
+            axtree_chars=len(ax_str),
+        )
+        self.traces.append(trace)
+        self._save_trace_if_configured()
+
+        return action, {
+            "brain": brain_label,
+            "s2_verdict": s2_verdict,
+            "elapsed_ms": resp.elapsed_ms,
+        }
+
+
+def create_real_agent_args(cfg: BrowserCUAConfig, *, agent_name: str = "MiniSkydiveBrowserCUA") -> Any:
+    """Create a picklable `agisdk.REAL.browsergym.experiments.AbstractAgentArgs` instance lazily."""
+    from .real_adapter import create_real_agent_args as _create
+
+    return _create(cfg, agent_name=agent_name)
