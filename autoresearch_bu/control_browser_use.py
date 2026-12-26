@@ -76,65 +76,158 @@ def _encode(paths: list[str]) -> list[str]:
     return out
 
 
-async def run_one(task: dict[str, Any], sem: asyncio.Semaphore, opts: dict[str, Any]) -> dict[str, Any]:
-    async with sem:
-        base_url, token, _ = ev.load_maas_credentials()
-        rec: dict[str, Any] = {"task_id": task["task_id"], "category": task["category"], "score": None}
-        t0 = time.perf_counter()
-        browser = Browser(headless=True, proxy=ProxySettings(server=opts["proxy"]) if opts["proxy"] else None)
-        llm = ChatOpenAI(
-            model=opts["model"],
-            base_url=base_url,
-            api_key=token,
-            max_completion_tokens=16384,
-            frequency_penalty=None,
-            timeout=180,
-            max_retries=5,
-        )
-        agent = Agent(task=task["confirmed_task"], llm=llm, browser=browser, use_judge=False, use_vision=True)
+async def run_one_inproc(task: dict[str, Any], opts: dict[str, Any]) -> dict[str, Any]:
+    """Execute and judge a single task inside an isolated worker process."""
+    base_url, token, _ = ev.load_maas_credentials()
+    rec: dict[str, Any] = {"task_id": task["task_id"], "category": task["category"], "score": None}
+    t0 = time.perf_counter()
+    browser = Browser(headless=True, proxy=ProxySettings(server=opts["proxy"]) if opts["proxy"] else None)
+    llm = ChatOpenAI(
+        model=opts["model"],
+        base_url=base_url,
+        api_key=token,
+        max_completion_tokens=16384,
+        frequency_penalty=None,
+        timeout=180,
+        max_retries=5,
+    )
+    agent = Agent(
+        task=task["confirmed_task"],
+        llm=llm,
+        browser=browser,
+        use_judge=False,
+        use_vision=True,
+        enable_signal_handler=False,
+    )
+    try:
         try:
+            history = await asyncio.wait_for(agent.run(max_steps=opts["max_steps"]), timeout=opts["task_timeout"])
+        except asyncio.TimeoutError:
+            history = agent.history
+            rec["execution_error"] = f"timeout {opts['task_timeout']}s"
+        except (Exception, asyncio.CancelledError) as exc:
+            history = agent.history
+            rec["execution_error"] = f"{type(exc).__name__}: {exc}"[:300]
+        final_result = history.final_result() or "Agent did not return a result"
+        steps = history.agent_steps()
+        shots = _encode([p for p in history.screenshot_paths() if p is not None])
+        rec.update(steps=history.number_of_steps())
+    finally:
+        try:
+            await browser.kill()
+        except (Exception, asyncio.CancelledError):
+            pass
+    try:
+        jr = await asyncio.to_thread(
+            ev.judge_trace,
+            task=task,
+            final_result=final_result,
+            agent_steps=steps,
+            screenshots_b64=shots,
+            judge_model=opts["judge_model"],
+            judge_effort=opts["judge_effort"],
+        )
+        rec.update(
+            score=1 if jr["verdict"] else 0,
+            status="judged",
+            judge_captcha=jr["reached_captcha"],
+            failure_reason=jr["failure_reason"][:400],
+        )
+    except Exception as exc:
+        jr = None
+        rec.update(status="judge_error", error=str(exc)[:300])
+    rec["wall_s"] = round(time.perf_counter() - t0, 1)
+    run_dir = pathlib.Path(opts["run_data_dir"])
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / f"{task['task_id']}.json").write_text(
+        json.dumps(
+            {
+                "task_id": task["task_id"],
+                "category": task["category"],
+                "final_result": final_result,
+                "agent_steps": steps,
+                "screenshots_b64": shots,
+                "judgement": jr,
+                "record": rec,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    icon = {1: "PASS", 0: "FAIL"}.get(rec["score"], "UNSCORED")
+    print(f"  {icon} {task['task_id'][:12]} [{task['category']}] steps={rec.get('steps')} wall={rec['wall_s']}s", flush=True)
+    return rec
+
+
+async def run_one_subproc(task: dict[str, Any], sem: asyncio.Semaphore, opts: dict[str, Any]) -> dict[str, Any]:
+    """Run one task in a fresh Python subprocess so bubus CancelledError never aborts sibling tasks."""
+    run_dir = pathlib.Path(opts["run_data_dir"])
+    art_file = run_dir / f"{task['task_id']}.json"
+    if opts.get("resume") and art_file.is_file():
+        try:
+            saved = json.loads(art_file.read_text(encoding="utf-8"))
+            rec = saved.get("record") or {}
+            if rec.get("status") == "judged" and int(rec.get("steps") or 0) > 0:
+                icon = {1: "PASS", 0: "FAIL"}.get(rec.get("score"), "UNSCORED")
+                print(
+                    f"  RESUME-{icon} {task['task_id'][:12]} [{task['category']}] steps={rec.get('steps')} wall={rec.get('wall_s')}s",
+                    flush=True,
+                )
+                return rec
+        except Exception:
+            pass
+
+    async with sem:
+        cmd = [
+            sys.executable,
+            str(pathlib.Path(__file__).resolve()),
+            "--exp-id",
+            opts["exp_id"],
+            "--single-task-id",
+            task["task_id"],
+            "--model",
+            opts["model"],
+            "--judge-model",
+            opts["judge_model"],
+            "--judge-effort",
+            opts["judge_effort"],
+            "--max-steps",
+            str(opts["max_steps"]),
+            "--task-timeout",
+            str(opts["task_timeout"]),
+            "--proxy",
+            opts["proxy"],
+        ]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=opts["task_timeout"] + 240)
+            if stdout:
+                for ln in stdout.decode("utf-8", errors="replace").splitlines():
+                    if ln.strip().startswith(("PASS", "FAIL", "UNSCORED")):
+                        print(f"  {ln.strip()}", flush=True)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+
+        if art_file.is_file():
             try:
-                history = await asyncio.wait_for(agent.run(max_steps=opts["max_steps"]), timeout=opts["task_timeout"])
-            except asyncio.TimeoutError:
-                history = agent.history
-                rec["execution_error"] = f"timeout {opts['task_timeout']}s"
-            except Exception as exc:
-                history = agent.history
-                rec["execution_error"] = f"{type(exc).__name__}: {exc}"[:300]
-            final_result = history.final_result() or "Agent did not return a result"
-            steps = history.agent_steps()
-            shots = _encode([p for p in history.screenshot_paths() if p is not None])
-            rec.update(steps=history.number_of_steps())
-        finally:
-            try:
-                await browser.kill()
+                return json.loads(art_file.read_text(encoding="utf-8"))["record"]
             except Exception:
                 pass
-        try:
-            jr = await asyncio.to_thread(
-                ev.judge_trace,
-                task=task,
-                final_result=final_result,
-                agent_steps=steps,
-                screenshots_b64=shots,
-                judge_model=opts["judge_model"],
-                judge_effort=opts["judge_effort"],
-            )
-            rec.update(score=1 if jr["verdict"] else 0, status="judged", judge_captcha=jr["reached_captcha"],
-                       failure_reason=jr["failure_reason"][:400])
-        except Exception as exc:
-            jr = None
-            rec.update(status="judge_error", error=str(exc)[:300])
-        rec["wall_s"] = round(time.perf_counter() - t0, 1)
-        run_dir = pathlib.Path(opts["run_data_dir"])
-        (run_dir / f"{task['task_id']}.json").write_text(
-            json.dumps({"task_id": task["task_id"], "category": task["category"], "final_result": final_result,
-                        "agent_steps": steps, "screenshots_b64": shots, "judgement": jr, "record": rec},
-                       ensure_ascii=False),
-            encoding="utf-8",
-        )
-        icon = {1: "PASS", 0: "FAIL"}.get(rec["score"], "UNSCORED")
-        print(f"  {icon} {task['task_id'][:12]} [{task['category']}] steps={rec.get('steps')} wall={rec['wall_s']}s", flush=True)
+        rec = {
+            "task_id": task["task_id"],
+            "category": task["category"],
+            "score": 0,
+            "steps": 0,
+            "status": "worker_crash",
+            "error": f"Subprocess exited {proc.returncode} without artifact",
+            "wall_s": 0.0,
+        }
+        print(f"  FAIL {task['task_id'][:12]} [{task['category']}] worker_crash rc={proc.returncode}", flush=True)
         return rec
 
 
@@ -142,6 +235,8 @@ async def amain() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--exp-id", default="bu_ctrl")
     ap.add_argument("--split", default="dev20")
+    ap.add_argument("--single-task-id", default="", help="Internal flag: execute one task in an isolated subprocess")
+    ap.add_argument("--resume", action="store_true", help="Reuse already-judged non-zero-step task artifacts")
     ap.add_argument("--model", default="deepseek-v4-flash")
     ap.add_argument("--judge-model", default="gpt-6.2-sol")
     ap.add_argument("--judge-effort", default="medium")
@@ -153,15 +248,22 @@ async def amain() -> int:
     ap.add_argument("--notes", default="")
     args = ap.parse_args()
 
-    tasks = ev.resolve_split(ev.load_tasks(), args.split)
+    all_tasks = ev.load_tasks()
     logs_root = ev.BU_DIR / "logs" / args.exp_id
     run_dir = logs_root / "run_data"
     run_dir.mkdir(parents=True, exist_ok=True)
     opts = vars(args) | {"run_data_dir": str(run_dir)}
+
+    if args.single_task_id:
+        by_id = {t["task_id"]: t for t in all_tasks}
+        await run_one_inproc(by_id[args.single_task_id], opts)
+        return 0
+
+    tasks = ev.resolve_split(all_tasks, args.split)
     print(f"=== CONTROL browser-use 0.13.7 + {args.model} | split={args.split} ({len(tasks)}) judge={args.judge_model} ===", flush=True)
     t0 = time.perf_counter()
     sem = asyncio.Semaphore(args.workers)
-    records = await asyncio.gather(*(run_one(t, sem, opts) for t in tasks))
+    records = await asyncio.gather(*(run_one_subproc(t, sem, opts) for t in tasks))
     wall = time.perf_counter() - t0
     summ = ev.summarize(list(records))
     print(f"\nCONTROL Score: {summ['passed']}/{summ['tasks']} ({summ['pass_rate_pct']:.1f}%) judge_errors={summ['judge_errors']}")

@@ -1,2 +1,3 @@
 timestamp	exp_id	commit	split	passed	total	pass_rate_pct	avg_steps	wall_s	s1_model	s2_model	judge_model	captcha_tasks	judge_errors	status	notes
 2026-12-26 20:09:40	bu001_rua_v5_dev20	da3d3ef	dev20	9	20	45.0	28.05	2198	deepseek-v4-flash(low)	deepseek-v4-flash(high)	gpt-6.2-sol(medium)	9	0	DEV	RUA v5 (zero-trust S2 + crop-zoom + sandbox upload) ds-v4-flash S1 low/S2 high; first BU V1 dev20 run
+2026-12-27 00:44:50	bu101_rua_v5p_ds41_dev20	fdd5e2e	dev20	9	20	45.0	24.4	4012	deepseek-v4-1-flash-1214(low)	deepseek-v4-1-flash-1214(high)	gpt-6.2-sol(medium)	5	0	HEAD2HEAD_OURS	MiniSkydive RUA v5+ (12K token budget) on DeepSeek v4.1; sequential no-contention run
