@@ -20,6 +20,7 @@ runs/
 autoresearch/logs/
 autoresearch_real/logs/
 autoresearch_real/results/
+autoresearch_real/visualizer/site/
 *.log
 .env
 .env.local

@@ -125,9 +125,9 @@ def resolve_task_list(split: str) -> tuple[str, list[str]]:
     raise ValueError(f"Unknown --split '{split}'. Use dev20 | full111 | v1det47 | site:<name> | task:<id,...>")
 
 
-def _run_one_task_worker(args_tuple: tuple[str, str, dict[str, Any], int, str, int]) -> dict[str, Any]:
+def _run_one_task_worker(args_tuple: tuple[str, str, dict[str, Any], int, str, int, bool]) -> dict[str, Any]:
     """Subprocess worker executing a single REAL Bench task via official `REAL.harness`."""
-    task_name, version, cfg_dict, max_steps, results_dir, boot_retries = args_tuple
+    task_name, version, cfg_dict, max_steps, results_dir, boot_retries, record_video = args_tuple
     from agisdk import REAL
 
     cfg = BrowserCUAConfig(**cfg_dict)
@@ -151,6 +151,8 @@ def _run_one_task_worker(args_tuple: tuple[str, str, dict[str, Any], int, str, i
             force_refresh=True,
             results_dir=results_dir,
         )
+        if record_video:
+            h.env_args["record_video"] = True
         res = h.run()
         rec = res.get(task_name, {})
         last_record = {
@@ -243,6 +245,7 @@ def main() -> int:
     parser.add_argument("--max-steps", type=int, default=25)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--boot-retries", type=int, default=2, help="Retries ONLY for n_steps==0 cold-boot network timeouts")
+    parser.add_argument("--record-video", action="store_true", help="Record Playwright browser screen video (.webm) per task")
     # Feature toggles for clean ablation
     parser.add_argument("--compact-axtree", action="store_true")
     parser.add_argument("--axtree-max-chars", type=int, default=80000)
@@ -324,7 +327,7 @@ def main() -> int:
     t0 = time.perf_counter()
     cfg_dict = dataclasses.asdict(cfg)
     work_items = [
-        (t, version, cfg_dict, args.max_steps, str(results_dir), args.boot_retries)
+        (t, version, cfg_dict, args.max_steps, str(results_dir), args.boot_retries, args.record_video)
         for t in tasks
     ]
 
