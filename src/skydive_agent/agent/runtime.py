@@ -67,8 +67,9 @@ class _SpeculativeVisionProbe:
     started_at: float
 
 _URGENT_PARTIAL_KEYWORDS = (
-    "停", "暂停", "取消", "算了", "松手", "放开", "放行", "别动",
-    "stop", "halt", "cancel", "release", "hold on", "show all", "show everything",
+    "停", "暂停", "取消", "算了", "松手", "松开", "放开", "放行", "别动",
+    "不用遮", "别遮", "挪开", "换遮", "改遮",
+    "stop", "halt", "cancel", "release", "let go", "uncover", "hold on", "show all", "show everything",
 )
 _NEGATED_STOP_PHRASES = (
     "别停", "不要停", "不用停", "没叫", "不是叫你", "不停", "继续",
@@ -2710,8 +2711,8 @@ class SkyDiveRuntime:
                         stagnant_repeat_count = 0
                         repeated_same_action = False
 
-                # H1: Trigger non-blocking background System-2 Blackboard updates either periodically OR immediately
-                # after a substantial voice instruction/constraint arrives (`_async_reflect_dirty`, rate-limited >=2 steps).
+                # H1: Trigger non-blocking background System-2 Blackboard updates either periodically OR
+                # after a substantial voice instruction/constraint arrives (`_async_reflect_dirty`, >=6 steps apart).
                 voice_bb_due = (
                     self._async_reflect_dirty
                     and not self._servo.active
