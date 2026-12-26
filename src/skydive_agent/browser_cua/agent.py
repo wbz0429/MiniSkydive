@@ -48,6 +48,14 @@ EXTENDED_ACTION_DOCS = BASIC_ACTION_DOCS + """
 - goto(url: str) — navigate directly to URL
 - tab_focus(index: int) — switch browser tab"""
 
+LIVE_WEB_EXTRA_DOCS = """
+- search_web(query: str) — run a web search query directly in the browser (use to find official websites, articles, prices, specs, docs)
+- scroll_element(bid: str, delta_y: float) — scroll INSIDE a specific inner scrollable sidebar, dropdown, or table container
+- scroll_to_top() / scroll_to_bottom() — jump to top or bottom of the page
+- extract_content() — extract clean full-page structured text & tables from the current page into observation context
+- upload_file(bid: str, filename: str) — attach a harmless auto-generated SANDBOX dummy file (e.g. upload_file('9', 'resume.pdf')) to a file input. Give only a plain file NAME; real local/system paths are never accessible.
+- new_tab(url: str) / tab_close() — open a URL in a new tab or close the current tab"""
+
 
 @dataclass
 class BrowserCUAConfig:
@@ -79,13 +87,16 @@ class BrowserCUAConfig:
 
     # Action space & RUA Dual-Brain flags
     use_extended_actions: bool = False
+    live_web_mode: bool = False
     use_multiaction: bool = False
     max_steps: int = 25
     use_structured_memory: bool = False
     memory_max_chars: int = 4000
     use_stagnation_recovery: bool = False
     stagnation_threshold: int = 2
+    use_crop_zoom_recovery: bool = False
     use_s2_verifier: bool = False
+    use_zero_trust_verifier: bool = False
     max_verifier_rejections: int = 2
     use_s2_initial_plan: bool = False
     history_window: int = 40
@@ -177,12 +188,25 @@ class MiniSkydiveBrowserCUAAgent:
         self.stagnation_streak: int = 0
         self.loop_reason: str = ""
         self.verifier_rejections: int = 0
+        self.placeholder_rejections: int = 0
         self.last_verifier_feedback: str = ""
         self.total_prompt_tokens: int = 0
         self.total_completion_tokens: int = 0
         self.s2_calls: int = 0
         self.task_id: str = ""
         self.goal_text: str = ""
+
+    @staticmethod
+    def _is_placeholder_answer(action: str) -> bool:
+        """True if a send_msg_to_user(...) payload carries no real content ("", "...", "<answer>", "TBD")."""
+        body = action[len("send_msg_to_user(") :].rstrip()
+        if body.endswith(")"):
+            body = body[:-1]
+        body = body.strip().strip("'\"").strip()
+        alnum = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]+", "", body)
+        if len(alnum) < 2:
+            return True
+        return body.lower() in {"<answer>", "answer", "tbd", "todo", "final answer", "<final answer>", "done"}
 
     @staticmethod
     def _extract_target_bid(action: str) -> str | None:
@@ -310,6 +334,8 @@ class MiniSkydiveBrowserCUAAgent:
         last_error: str,
     ) -> list[dict[str, Any]]:
         action_docs = EXTENDED_ACTION_DOCS if self.cfg.use_extended_actions else BASIC_ACTION_DOCS
+        if self.cfg.live_web_mode:
+            action_docs = action_docs + LIVE_WEB_EXTRA_DOCS
         sys_prompt = (
             "You are a web browser assistant. Review the user's goal, the current page accessibility tree, "
             "and screenshot, then output your next single browser action inside a fenced code block like:\n"
@@ -337,6 +363,40 @@ class MiniSkydiveBrowserCUAAgent:
             {"role": "user", "content": user_parts},
         ]
 
+    def _build_crop_zoom_url(self, obs: dict[str, Any], target_bid: str | None) -> str | None:
+        """Crop and 2.5x zoom around a stuck element's bounding box for pixel-precise S2 recovery."""
+        if not target_bid or obs.get("screenshot") is None:
+            return None
+        ep = obs.get("extra_element_properties") or {}
+        props = ep.get(target_bid)
+        if not props or not props.get("bbox"):
+            return None
+        try:
+            from PIL import Image
+
+            raw = obs["screenshot"]
+            img = raw if isinstance(raw, Image.Image) else Image.fromarray(raw)
+            if img.mode != "RGB":
+                img = img.convert("RGB")
+            x, y, w, h = [float(v) for v in props["bbox"]]
+            cx, cy = x + w / 2.0, y + h / 2.0
+            pad_x = max(140.0, w * 1.4)
+            pad_y = max(90.0, h * 1.8)
+            left = max(0, int(round(cx - pad_x)))
+            top = max(0, int(round(cy - pad_y)))
+            right = min(img.width, int(round(cx + pad_x)))
+            bottom = min(img.height, int(round(cy + pad_y)))
+            if right - left < 24 or bottom - top < 24:
+                return None
+            crop = img.crop((left, top, right, bottom))
+            zoomed = crop.resize(
+                (min(960, int(crop.width * 2)), min(720, int(crop.height * 2))),
+                Image.Resampling.LANCZOS,
+            )
+            return image_to_data_url(zoomed, max_width=960, quality=85)
+        except Exception:
+            return None
+
     def _build_rua_messages(
         self,
         goal: str,
@@ -347,34 +407,51 @@ class MiniSkydiveBrowserCUAAgent:
         *,
         is_stagnant: bool = False,
         verifier_feedback: str = "",
+        crop_zoom_url: str | None = None,
+        extra_page_text: str = "",
     ) -> list[dict[str, Any]]:
         action_docs = EXTENDED_ACTION_DOCS if self.cfg.use_extended_actions else BASIC_ACTION_DOCS
+        if self.cfg.live_web_mode:
+            action_docs = action_docs + LIVE_WEB_EXTRA_DOCS
         som_note = (
             "The screenshot has color-coded Set-of-Mark `[bid]` badges matching the bids in the Accessibility Tree. "
             if self.cfg.use_som
             else ""
         )
+        live_web_rules = (
+            "\n8. Live-Web Research, Evidence & Honesty Rules:\n"
+            "   - If starting from a blank page or needing an external website, use `search_web('...')` or `goto('https://...')` immediately.\n"
+            "   - For information retrieval / comparison / research tasks: use `extract_content()` when reading long articles, tables, specs, or pricing lists; collect ALL requested fields accurately with exact numbers, units, URLs, and dates.\n"
+            "   - STRICT CAPTCHA RULE: NEVER attempt to solve, click through, or bypass any CAPTCHA, reCAPTCHA, hCaptcha, or Cloudflare 'Verify you are human' challenge. If blocked by a CAPTCHA/anti-bot gate, immediately call `report_infeasible('Blocked by CAPTCHA / anti-bot verification on <site>')`.\n"
+            "   - Use websites through their normal public pages. Do NOT route around a blocked/unavailable site via third-party scraping or reader proxies, scraped private API keys, or other circumvention; if the required site is unavailable, say so honestly in your final answer.\n"
+            "   - Final answers must answer EXACTLY the question asked: re-read the goal, give the single specific value/entity/count requested (with every requested field, link, and unit), and do not hedge with over-inclusive alternatives or substitute a related quantity (e.g. number of records vs number of individuals).\n"
+            if self.cfg.live_web_mode
+            else ""
+        )
         sys_prompt = f"""You are MiniSkydive RUA Browser-CUA, an expert autonomous web agent operating a real browser.
 {som_note}
 # Critical Web Execution Rules
-1. Satisfy EVERY single constraint in the user's goal (exact item/variant/quantity, dates, times, recipients, price limits, filters, sorting, form fields, and final confirmation).
-2. NEVER stop halfway! For transactional tasks (ordering, booking, sending email/message, creating calendar events, posting jobs, submitting forms, cancelling/modifying orders), you MUST complete the final submit/confirm/place-order/send button AND verify the confirmation state on screen before calling `send_msg_to_user(...)`.
+1. Satisfy EVERY single constraint in the user's goal — AND respect scope boundaries:
+   - Do NOT over-act! If the user asks to "Find", "Show", or "Search" options (without asking to buy/book/order), stay on the filtered results/listing and report the verified results — NEVER place an unsolicited booking or order!
+   - Conversely, for explicit transactional goals (Order, Book, Send, Reply, Create, Delete, Archive, Invite, Hire, Submit), you MUST click the final Confirm/Submit/Send/Place Order button AND verify the confirmation state on screen before calling `send_msg_to_user(...)`.
+   - Pre-Commit Check: Before any irreversible action (Place Order, Book, Delete, Archive, Send), double-check the exact target recipient/item/dates/price/workflow matches the goal (e.g., use an actual Job Invite workflow rather than a plain chat message when asked to invite to a job).
+2. NEVER stop halfway or fabricate facts! Every name, number, price, date, count, or URL reported in `send_msg_to_user(...)` MUST come directly from verified on-screen content.
 3. For dropdowns, autocomplete inputs, and date/time pickers (locations, restaurants, dates, times, recipients):
    - After typing into an autocomplete input with `fill`, check if a suggestion list appeared and CLICK the matching suggestion or press `Enter`.
    - On booking/search sites (restaurants, hotels, flights, rentals, calendar):
      * ALWAYS adjust Date, Time, Party/Guest breakdown (Adults vs Children vs Infants), and Filters BEFORE concluding slots/items are unavailable, and verify rendered date/time/guest/filter chips match the goal before Search/Confirm!
      * If a desired booking time slot isn't shown for the default party size/search, check adjacent search times (e.g., 30 min earlier) AND other party sizes (when the user did not specify party size) before ever concluding unavailable.
      * On calendars: if the goal asks for a time RANGE (start–end) or RECURRENCE (e.g. Monday through Friday / weekly), use **Event** (not a Task without recurrence/end-time) and confirm Title, Date, Start/End Time, and Recurrence BEFORE clicking Save.
-   - NEVER give up with `report_infeasible` unless the goal is genuinely contradictory after exhausting search, filters, time/party options, and pagination.
+   - NEVER give up with `report_infeasible` unless blocked by a real CAPTCHA/login wall or truly impossible after exhausting search, filters, and pagination.
 4. For scrolling, overlays, inner lists, and unlabeled icons:
-   - If an option inside an open dropdown/listbox (`[in-menu]`) OR an item inside an off-screen scrollable list/sidebar appears in the AX-tree, you can `click(bid)` it DIRECTLY (Playwright auto-scrolls the inner container!). To scroll an inner sidebar/list manually, `hover(bid_inside_list)` before `scroll(0, 500)`.
+   - If an option inside an open dropdown/listbox (`[in-menu]`) OR an item inside an off-screen scrollable list/sidebar appears in the AX-tree, you can `click(bid)` it DIRECTLY (Playwright auto-scrolls the inner container!). To scroll an inner sidebar/list manually, use `scroll_element(bid, 500)` or `hover(bid_inside_list)` before `scroll(0, 500)`.
    - If a target button near the bottom/corner is partially covered by a floating chat bar or popup, `scroll(0, 300)` so the target moves into the clear center of the viewport.
-   - Visually inspect unlabeled icon buttons (trash can = Delete, envelope = Mark read/unread, checkbox = Select, magnifying glass = Search) in the screenshot instead of wasting many steps hovering each icon one by one.
+   - Visually inspect unlabeled icon buttons (trash can = Delete, envelope = Mark read/unread, checkbox = Select, magnifying glass = Search, three dots `...` = More menu) in the screenshot instead of wasting many steps hovering each icon one by one.
 5. Maintain rich, accurate persistent `memory`: record all verified facts, names, visited items (so you never reopen the same listing twice), prices, dates, IDs, and completed vs remaining sub-steps.
 6. Multi-surface discovery & date filtering:
-   - NEVER guess or substitute a wrong person, item, date range, or filter! If a person/message/item is not in the default list after 1 search/scroll, check other surfaces immediately (Notifications, Sent/All Mail/Trash, Talent/Proposals, next page `>` pagination) AND inspect the full Off-screen section of the AX-tree!
+   - NEVER guess or substitute a wrong person, item, date range, or filter! If a person/message/item is not in the default list after 1 search/scroll, check other surfaces immediately (Notifications, Sent/All Mail/Trash, Talent/Proposals, next page `>` pagination, or directly from a person's profile/offer page) AND inspect the full Off-screen section of the AX-tree!
    - When filtering/deleting items by date (e.g. "older than 2 months"), if a search operator does not filter as expected, simply inspect the visible/off-screen date column in the list (usually sorted newest-to-oldest), paginate/scroll to the cutoff date, and directly select & act on the matching rows!
-7. If a `click(bid)` failed, toggled back and forth, or had no visible effect, IMMEDIATELY switch strategy: compare Previous vs Current screenshot to see what changed, inspect modals/dropdowns at the bottom of the AX-tree, use `mouse_click(x, y)` on its `@(x,y)` center coordinate, press `Enter`/`Escape`, or choose a different UI control.
+7. If a `click(bid)` failed, toggled back and forth, or had no visible effect, IMMEDIATELY switch strategy: compare Previous vs Current screenshot to see what changed, inspect modals/dropdowns at the bottom of the AX-tree, check for a `...` menu or parent/child control, use `mouse_click(x, y)` on its exact `@(x,y)` coordinate, press `Enter`/`Escape`, or choose a different UI control.{live_web_rules}
 
 {action_docs}
 
@@ -414,12 +491,13 @@ Return a single JSON object with keys:
             )
 
         advisory_text = ("\n\n" + "\n\n".join(advisory_blocks)) if advisory_blocks else ""
+        extra_text_block = f"\n\n# Extracted Page Text / Content\n{extra_page_text[:20000]}" if extra_page_text else ""
         user_text = (
             f"# Goal\n{goal}\n\n"
             f"# Browser State (Step {self.step_count}/{self.cfg.max_steps})\n{telemetry_header}"
             f"{advisory_text}\n\n"
             f"# Action History\n{self._format_history()}\n\n"
-            f"# Page Elements & Accessibility Tree\n{ax_str}\n\n"
+            f"# Page Elements & Accessibility Tree\n{ax_str}{extra_text_block}\n\n"
             "Return ONLY the JSON object with thought, memory, next_goal, and action."
         )
         user_parts: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
@@ -430,6 +508,9 @@ Return a single JSON object with keys:
             if self.cfg.use_prev_screenshot and self.prev_screenshot_url:
                 user_parts.append({"type": "text", "text": "# Current Step Screenshot (AFTER your last action)"})
             user_parts.append({"type": "image_url", "image_url": {"url": img_url, "detail": "auto"}})
+        if crop_zoom_url:
+            user_parts.append({"type": "text", "text": "# 2x Crop-Zoom Around Stuck Control (inspect icon/overlay precisely)"})
+            user_parts.append({"type": "image_url", "image_url": {"url": crop_zoom_url, "detail": "high"}})
 
         return [
             {"role": "system", "content": sys_prompt},
@@ -476,58 +557,83 @@ Return a single JSON object with keys:
         telemetry_header: str,
         ax_str: str,
         img_url: str | None,
+        extra_page_text: str = "",
     ) -> tuple[bool, str, str | None]:
-        """System-2 strict gate before `send_msg_to_user` terminates the episode.
+        """System-2 strict gate before `send_msg_to_user` or `report_infeasible` terminates the episode.
 
-        Returns `(approved, feedback, optional_override_action)`.
+        When `use_zero_trust_verifier=True`, S1's subjective `working_memory` is deliberately
+        WITHHELD to prevent correlated self-confirmation bias — S2 must verify every atomic
+        goal requirement directly from raw on-screen evidence and the action history.
         """
         self.s2_calls += 1
         action_docs = EXTENDED_ACTION_DOCS if self.cfg.use_extended_actions else BASIC_ACTION_DOCS
+        if self.cfg.live_web_mode:
+            action_docs = action_docs + LIVE_WEB_EXTRA_DOCS
+        zero_trust_note = (
+            "\nZERO-TRUST ADVERSARIAL AUDIT PROTOCOL:\n"
+            "- Be SKEPTICAL of the fast agent's claim in `proposed_action`! Treat it as UNVERIFIED until proven by direct on-screen evidence in the Screenshot and Accessibility Tree.\n"
+            "- Break the User Goal into atomic requirements and check EACH ONE: exact entity/person name (NEVER approve a similar-name substitute like Alexa Richardson for Alex Rodriguez!), exact workflow (e.g. Job Invite vs plain message), exact dates/times/guests/filters, exact item count/format, and whether final submission actually occurred.\n"
+            "- READ-ONLY ISOLATION: If the current screen ALREADY satisfies every requirement (e.g., filtered search results are displayed with all requested criteria), APPROVE immediately — do NOT emit a click that opens popups or disrupts the valid final page state!\n"
+            if self.cfg.use_zero_trust_verifier
+            else ""
+        )
         sys_prompt = f"""You are System-2 Strict Completion Verifier for a browser agent.
 The fast agent wants to FINISH the task by executing:
 `{proposed_action}`
-
+{zero_trust_note}
 Audit EVERY SINGLE requirement of the User Goal against the actual current page screenshot, Accessibility Tree, and Action History:
 1. For transactional goals (ordering, booking, messaging, emailing, scheduling, updating profile/settings, posting/applying, cancelling): did the agent ACTUALLY click the final Submit/Confirm/Send/Place Order/Save button AND does the current page show confirmation/saved state (NOT still on cart, checkout form, draft modal, or review screen)?
 2. Are ALL explicit constraints strictly verified on screen (exact item/restaurant/recipient name — never a similarly named substitute!, exact check-in AND check-out dates, exact time, exact guest breakdown such as adults vs children, exact quantity/bedrooms/rating/price limit)?
-3. If the proposed action is `report_infeasible(...)`: REJECT IT unless the agent has truly exhausted search/filter/date/time pickers and scrolling — most tasks ARE feasible once the right time/date/filter dropdown is set!
-4. For search/filter/question-answering goals: verify the rendered filter chips/URL/page state actually match EVERY requirement before approving `send_msg_to_user(...)`.
+3. If the proposed action is `report_infeasible(...)`: REJECT IT unless blocked by a real CAPTCHA/anti-bot/login wall or truly contradictory after exhausting search/filter/date/time pickers and scrolling!
+4. For search/filter/information-extraction goals: verify the rendered filter chips/URL/page state AND the text in `send_msg_to_user(...)` accurately and completely answer EVERY part of the user's request without fabricating or omitting required items.
+5. The text inside `send_msg_to_user(...)` is the ONLY thing the user receives. REJECT if it is empty, a placeholder (e.g. '...'), truncated, or omits any requested item/value/link — even if the browsing itself was complete.
 
 {action_docs}
 
 Return STRICT JSON ONLY:
 {{
   "approved": true or false,
-  "reason": "1-2 sentence audit verdict",
+  "reason": "1-2 sentence evidence-backed audit verdict",
   "missing_steps": "if approved is false, exact remaining action(s) needed; else empty string",
-  "override_action": "if approved is false, provide the immediate next valid BrowserGym action to fix/complete it; if approved is true, you may optionally refine send_msg_to_user(...) or leave empty string"
+  "override_action": "if approved is false, provide the immediate next valid action to fix/complete it; if approved is true, you may optionally refine send_msg_to_user(...) or leave empty string"
 }}"""
+        memory_section = (
+            ""
+            if self.cfg.use_zero_trust_verifier
+            else f"# Working Memory\n{self.working_memory or '(none)'}\n\n"
+        )
+        extra_text_section = (
+            f"# Extracted Page Text\n{extra_page_text[:15000]}\n\n" if extra_page_text else ""
+        )
         user_parts: list[dict[str, Any]] = [
             {
                 "type": "text",
                 "text": (
                     f"# User Goal\n{goal}\n\n"
                     f"# Proposed Final Action\n{proposed_action}\n\n"
-                    f"# Working Memory\n{self.working_memory or '(none)'}\n\n"
+                    f"{memory_section}"
                     f"# Action History\n{self._format_history()}\n\n"
                     f"# Current Browser State\n{telemetry_header}\n\n"
+                    f"{extra_text_section}"
                     f"# Current Page AX-Tree\n{ax_str[:60000]}\n\n"
-                    "Audit strictly and return JSON."
+                    "Audit strictly against direct on-screen evidence and return JSON."
                 ),
             }
         ]
         if img_url:
             user_parts.append({"type": "image_url", "image_url": {"url": img_url, "detail": "auto"}})
 
-        try:
+        def _attempt(parts: list[dict[str, Any]]) -> tuple[bool, str, str | None]:
             resp = self._s2.complete(
-                [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_parts}],
+                [{"role": "system", "content": sys_prompt}, {"role": "user", "content": parts}],
                 json_mode=True,
                 max_tokens=700,
             )
             self.total_prompt_tokens += resp.prompt_tokens
             self.total_completion_tokens += resp.completion_tokens
-            parsed = json.loads(resp.content)
+            txt = resp.content.strip()
+            start, end = txt.find("{"), txt.rfind("}")
+            parsed = json.loads(txt[start : end + 1] if start >= 0 and end > start else txt)
             approved = bool(parsed.get("approved", True))
             reason = str(parsed.get("reason", "")).strip()
             missing = str(parsed.get("missing_steps", "")).strip()
@@ -537,10 +643,20 @@ Return STRICT JSON ONLY:
                 override_clean = override_turn.action if override_turn.parse_mode != "fallback" else None
             else:
                 override_clean = None
-            feedback = f"{reason} {missing}".strip()
-            return approved, feedback, override_clean
+            return approved, f"{reason} {missing}".strip(), override_clean
+
+        try:
+            return _attempt(user_parts)
         except Exception:
-            # Never block completion on verifier parsing failure
+            pass
+        try:
+            # Retry once with a lighter, text-only payload (gateway 4xx/5xx on large multimodal bodies, JSON glitches)
+            light_text = user_parts[0]["text"]
+            if len(light_text) > 30000:
+                light_text = light_text[:30000] + "\n... [truncated for retry]"
+            return _attempt([{"type": "text", "text": light_text}])
+        except Exception:
+            # Never block completion on repeated verifier failure
             return True, "verifier_fallback_approve", None
 
     def act(self, obs: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -588,6 +704,12 @@ Return STRICT JSON ONLY:
         if use_s2_for_step:
             self.s2_calls += 1
 
+        extra_page_text = str(obs.get("page_text") or "").strip()
+        crop_zoom_url: str | None = None
+        if use_s2_for_step and self.cfg.use_crop_zoom_recovery and self.traces:
+            stuck_bid = self._extract_target_bid(self.traces[-1].action)
+            crop_zoom_url = self._build_crop_zoom_url(obs, stuck_bid)
+
         if self.cfg.arch == "baseline":
             messages = self._build_baseline_messages(self.goal_text, url, ax_str, img_url, last_error)
             json_mode = False
@@ -600,6 +722,8 @@ Return STRICT JSON ONLY:
                 last_error,
                 is_stagnant=is_stagnant,
                 verifier_feedback=self.last_verifier_feedback,
+                crop_zoom_url=crop_zoom_url,
+                extra_page_text=extra_page_text,
             )
             self.last_verifier_feedback = ""
             json_mode = self.cfg.use_structured_memory
@@ -630,6 +754,24 @@ Return STRICT JSON ONLY:
         action = turn.action
         s2_verdict = ""
 
+        # Deterministic guard: a terminal answer that is empty / a placeholder (e.g. send_msg_to_user('...'))
+        # can never satisfy the user, regardless of what the page shows.
+        if (
+            self.cfg.arch == "rua_dual_brain"
+            and action.startswith("send_msg_to_user(")
+            and self._is_placeholder_answer(action)
+            and self.placeholder_rejections < 2
+        ):
+            self.placeholder_rejections += 1
+            self.last_verifier_feedback = (
+                "Your send_msg_to_user(...) message was EMPTY or a placeholder (e.g. '...'). The user ONLY receives "
+                "that text. Re-issue send_msg_to_user with the COMPLETE final answer, writing out every requested fact, "
+                "number, name and URL from your verified memory."
+            )
+            action = "noop(100)"
+            brain_label = "guard_placeholder_answer"
+            s2_verdict = "REJECTED: placeholder final answer"
+
         # System-2 Pre-Completion Strict Verifier Gate (gates BOTH send_msg_to_user and report_infeasible)
         is_terminal_action = action.startswith("send_msg_to_user(") or action.startswith("report_infeasible(")
         if (
@@ -644,6 +786,7 @@ Return STRICT JSON ONLY:
                 telemetry_header=telemetry_header,
                 ax_str=ax_str,
                 img_url=img_url,
+                extra_page_text=extra_page_text,
             )
             if not approved:
                 self.verifier_rejections += 1

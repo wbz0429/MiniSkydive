@@ -18,11 +18,14 @@ from .axtree_som import (
     render_som_screenshot,
 )
 from .llm_bridge import BrowserCUAClient, LLMConfigSpec, LLMResponse, load_maas_credentials
+from .live_browser import LiveBrowserRunner, LiveEpisodeResult
 
 __all__ = [
     "BrowserCUAClient",
     "LLMConfigSpec",
     "LLMResponse",
+    "LiveBrowserRunner",
+    "LiveEpisodeResult",
     "PageTelemetry",
     "ParsedAgentTurn",
     "build_element_index",

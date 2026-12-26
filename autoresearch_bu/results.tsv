@@ -1,0 +1,2 @@
+timestamp	exp_id	commit	split	passed	total	pass_rate_pct	avg_steps	wall_s	s1_model	s2_model	judge_model	captcha_tasks	judge_errors	status	notes
+2026-12-26 20:09:40	bu001_rua_v5_dev20	da3d3ef	dev20	9	20	45.0	28.05	2198	deepseek-v4-flash(low)	deepseek-v4-flash(high)	gpt-6.2-sol(medium)	9	0	DEV	RUA v5 (zero-trust S2 + crop-zoom + sandbox upload) ds-v4-flash S1 low/S2 high; first BU V1 dev20 run

@@ -130,6 +130,8 @@ def _run_one_task_worker(args_tuple: tuple[str, str, dict[str, Any], int, str, i
     task_name, version, cfg_dict, max_steps, results_dir, boot_retries, record_video = args_tuple
     from agisdk import REAL
 
+    cfg_dict = dict(cfg_dict)
+    official_model = str(cfg_dict.pop("_official_demo_model", "") or "")
     cfg = BrowserCUAConfig(**cfg_dict)
     attempt = 0
     last_record: dict[str, Any] = {}
@@ -137,7 +139,12 @@ def _run_one_task_worker(args_tuple: tuple[str, str, dict[str, Any], int, str, i
 
     while attempt <= boot_retries:
         attempt += 1
-        agent_args = create_real_agent_args(cfg, agent_name=f"MiniSkydive_{cfg.arch}")
+        if official_model:
+            from skydive_agent.browser_cua.real_official_baseline import create_official_demo_args
+
+            agent_args = create_official_demo_args(official_model)
+        else:
+            agent_args = create_real_agent_args(cfg, agent_name=f"MiniSkydive_{cfg.arch}")
         h = REAL.harness(
             agentargs=agent_args,
             task_name=task_name,
@@ -238,6 +245,11 @@ def main() -> int:
     parser.add_argument("--exp-id", default="exp_dev", help="Experiment ID (used for log directory & TSV)")
     parser.add_argument("--split", default="dev20", help="dev20 | full111 | v1det47 | site:<name> | task:<id,...>")
     parser.add_argument("--arch", default="baseline", choices=["baseline", "rua_dual_brain"])
+    parser.add_argument(
+        "--official-demo-model",
+        default="",
+        help="Run the stock agisdk REAL DemoAgent (official harness agent) with this MaaS model instead of MiniSkydive",
+    )
     parser.add_argument("--s1-model", default="deepseek-v4-flash")
     parser.add_argument("--s1-effort", default="low", choices=["none", "low", "medium", "high"])
     parser.add_argument("--s2-model", default="deepseek-v4-flash")
@@ -257,12 +269,14 @@ def main() -> int:
     parser.add_argument("--multiaction", action="store_true")
     parser.add_argument("--structured-memory", action="store_true")
     parser.add_argument("--stagnation-recovery", action="store_true")
+    parser.add_argument("--crop-zoom", action="store_true")
     parser.add_argument("--s2-verifier", action="store_true")
+    parser.add_argument("--zero-trust-verifier", action="store_true")
     parser.add_argument("--s2-initial-plan", action="store_true")
     parser.add_argument(
         "--preset",
         default="",
-        choices=["", "baseline", "rua_full", "rua_v3", "rua_v4"],
+        choices=["", "baseline", "rua_full", "rua_v3", "rua_v4", "rua_v5"],
         help="Shorthand preset flags",
     )
     parser.add_argument("--append-tsv", action="store_true")
@@ -270,7 +284,7 @@ def main() -> int:
     parser.add_argument("--notes", default="")
     args = parser.parse_args()
 
-    if args.preset in ("rua_full", "rua_v3", "rua_v4"):
+    if args.preset in ("rua_full", "rua_v3", "rua_v4", "rua_v5"):
         args.arch = "rua_dual_brain"
         args.compact_axtree = True
         args.som = True
@@ -280,11 +294,14 @@ def main() -> int:
         args.structured_memory = True
         args.stagnation_recovery = True
         args.s2_verifier = True
-        if args.preset in ("rua_v3", "rua_v4"):
+        if args.preset in ("rua_v3", "rua_v4", "rua_v5"):
             args.multiaction = True
-        if args.preset == "rua_v4":
+        if args.preset in ("rua_v4", "rua_v5"):
             args.prev_screenshot = True
             args.axtree_max_chars = max(args.axtree_max_chars, 80000)
+        if args.preset == "rua_v5":
+            args.zero_trust_verifier = True
+            args.crop_zoom = True
 
     version, tasks = resolve_task_list(args.split)
 
@@ -312,7 +329,9 @@ def main() -> int:
         max_steps=args.max_steps,
         use_structured_memory=args.structured_memory,
         use_stagnation_recovery=args.stagnation_recovery,
+        use_crop_zoom_recovery=args.crop_zoom,
         use_s2_verifier=args.s2_verifier,
+        use_zero_trust_verifier=args.zero_trust_verifier,
         use_s2_initial_plan=args.s2_initial_plan,
         trace_dir=str(traces_dir),
     )
@@ -326,6 +345,10 @@ def main() -> int:
 
     t0 = time.perf_counter()
     cfg_dict = dataclasses.asdict(cfg)
+    if args.official_demo_model:
+        cfg_dict["_official_demo_model"] = args.official_demo_model
+        cfg_dict["use_axtree"] = True
+        cfg_dict["use_screenshot"] = True
     work_items = [
         (t, version, cfg_dict, args.max_steps, str(results_dir), args.boot_retries, args.record_video)
         for t in tasks
@@ -441,8 +464,12 @@ def main() -> int:
             total=total,
             avg_steps=avg_steps,
             wall_s=wall_s,
-            s1_model=f"{cfg.s1_model}({cfg.s1_reasoning_effort})",
-            s2_model=f"{cfg.s2_model}({cfg.s2_reasoning_effort})" if cfg.arch == "rua_dual_brain" else "-",
+            s1_model=(
+                f"REAL-DemoAgent:{args.official_demo_model}"
+                if args.official_demo_model
+                else f"{cfg.s1_model}({cfg.s1_reasoning_effort})"
+            ),
+            s2_model=f"{cfg.s2_model}({cfg.s2_reasoning_effort})" if (cfg.arch == "rua_dual_brain" and not args.official_demo_model) else "-",
             status=args.status,
             notes=args.notes,
         )

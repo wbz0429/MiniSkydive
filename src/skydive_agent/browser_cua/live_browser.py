@@ -1,0 +1,1068 @@
+"""Live-web Playwright driver for MiniSkydive RUA Browser-CUA.
+
+Runs MiniSkydiveBrowserCUAAgent directly against live 2026 websites (e.g., BU Bench V1)
+with zero dependency on `agisdk` or BrowserGym. Provides:
+- Open-Shadow-DOM-aware interactive element tagging (`data-skydive-bid`)
+- BrowserGym-compatible `axtree_txt` + `extra_element_properties` so existing SoM,
+  compact AX-tree pruning, Crop-Zoom, and telemetry work identically
+- Full action execution (click, fill, select_option, search_web, scroll_element,
+  extract_content, multi-tab management, multiaction batches)
+- Honest passive CAPTCHA / anti-bot gate detection (NEVER bypasses CAPTCHAs!)
+"""
+from __future__ import annotations
+
+import ast
+import base64
+import io
+import os
+import re
+import time
+import urllib.parse
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from PIL import Image
+
+from .agent import BrowserCUAConfig, MiniSkydiveBrowserCUAAgent
+
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/134.0.0.0 Safari/537.36"
+)
+
+# Extracts BrowserGym-compatible axtree_txt, extra_element_properties, focused bid,
+# and passive CAPTCHA gate signal from the live page + open Shadow DOMs.
+_DOM_EXTRACT_JS = r"""
+() => {
+  const vw = window.innerWidth || 1280;
+  const vh = window.innerHeight || 720;
+
+  // Clear previous bids cleanly
+  const prevTagged = document.querySelectorAll('[data-skydive-bid]');
+  for (const el of prevTagged) {
+    el.removeAttribute('data-skydive-bid');
+  }
+
+  let nextBid = 1;
+  const props = {};
+  const lines = [];
+  let focusedBid = null;
+
+  const INTERACTIVE_TAGS = new Set([
+    'A', 'BUTTON', 'INPUT', 'TEXTAREA', 'SELECT', 'OPTION', 'SUMMARY', 'DETAILS'
+  ]);
+  const INTERACTIVE_ROLES = new Set([
+    'button', 'link', 'textbox', 'searchbox', 'combobox', 'listbox', 'option',
+    'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox',
+    'menuitemradio', 'slider', 'spinbutton', 'treeitem', 'gridcell'
+  ]);
+  const SKIP_TAGS = new Set([
+    'SCRIPT', 'STYLE', 'NOSCRIPT', 'META', 'LINK', 'HEAD', 'BR', 'HR', 'SVG', 'PATH', 'TEMPLATE'
+  ]);
+  const HEADING_TAGS = new Set(['H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
+
+  function cleanText(s, maxLen = 140) {
+    if (!s) return '';
+    const t = String(s).replace(/\s+/g, ' ').trim();
+    return t.length > maxLen ? t.slice(0, maxLen - 3) + '...' : t;
+  }
+
+  function isHidden(el, style) {
+    if (!style) return true;
+    if (style.display === 'none' || style.visibility === 'hidden') return true;
+    if (parseFloat(style.opacity || '1') === 0) return true;
+    if (el.hasAttribute && el.hasAttribute('hidden')) return true;
+    if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') {
+      // Still allow dialog children if they aren't genuinely invisible, otherwise skip
+      return true;
+    }
+    return false;
+  }
+
+  function inferRole(el) {
+    const ariaRole = (el.getAttribute && el.getAttribute('role') || '').trim().toLowerCase();
+    if (ariaRole) return ariaRole;
+    const tag = el.tagName;
+    if (tag === 'A' && el.hasAttribute('href')) return 'link';
+    if (tag === 'BUTTON' || tag === 'SUMMARY') return 'button';
+    if (tag === 'SELECT') return 'combobox';
+    if (tag === 'OPTION') return 'option';
+    if (tag === 'TEXTAREA') return 'textbox';
+    if (tag === 'INPUT') {
+      const t = (el.getAttribute('type') || 'text').toLowerCase();
+      if (t === 'checkbox') return 'checkbox';
+      if (t === 'radio') return 'radio';
+      if (t === 'submit' || t === 'button' || t === 'reset') return 'button';
+      if (t === 'search') return 'searchbox';
+      if (t === 'range') return 'slider';
+      if (t === 'number') return 'spinbutton';
+      return 'textbox';
+    }
+    if (HEADING_TAGS.has(tag)) return 'heading';
+    if (tag === 'NAV') return 'navigation';
+    if (tag === 'MAIN') return 'main';
+    if (tag === 'DIALOG') return 'dialog';
+    if (tag === 'TABLE') return 'table';
+    if (tag === 'TR') return 'row';
+    if (tag === 'TH') return 'columnheader';
+    if (tag === 'TD') return 'cell';
+    if (tag === 'LI') return 'listitem';
+    if (tag === 'P') return 'paragraph';
+    if (tag === 'IMG') return 'img';
+    if (tag === 'ARTICLE') return 'article';
+    if (tag === 'LABEL') return 'label';
+    return 'generic';
+  }
+
+  function isInteractive(el, style, rect, hasInteractiveAncestor) {
+    const tag = el.tagName;
+    if (tag === 'INPUT' && (el.getAttribute('type') || '').toLowerCase() === 'hidden') return false;
+    if (INTERACTIVE_TAGS.has(tag)) {
+      if (tag === 'A' && !el.hasAttribute('href') && !el.onclick && style.cursor !== 'pointer') return false;
+      return true;
+    }
+    const role = (el.getAttribute && el.getAttribute('role') || '').trim().toLowerCase();
+    if (INTERACTIVE_ROLES.has(role)) return true;
+    if (el.isContentEditable) return true;
+    if (el.hasAttribute && (el.hasAttribute('onclick') || el.hasAttribute('jsaction'))) {
+      return rect.width > 4 && rect.height > 4 && rect.width * rect.height < vw * vh * 0.65;
+    }
+    const tabIdx = el.getAttribute && el.getAttribute('tabindex');
+    if (tabIdx !== null && tabIdx !== '' && parseInt(tabIdx, 10) >= 0) {
+      return rect.width > 4 && rect.height > 4 && rect.width * rect.height < vw * vh * 0.65;
+    }
+    if (!hasInteractiveAncestor && style.cursor === 'pointer') {
+      const area = rect.width * rect.height;
+      // Avoid tagging gigantic page wrappers or tiny invisible dots
+      if (area >= 40 && area < vw * vh * 0.45 && rect.width <= vw * 0.92 && rect.height <= 420) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function getAccessibleName(el) {
+    const ariaLabel = el.getAttribute && el.getAttribute('aria-label');
+    if (ariaLabel && ariaLabel.trim()) return cleanText(ariaLabel);
+    const title = el.getAttribute && el.getAttribute('title');
+    const placeholder = el.getAttribute && el.getAttribute('placeholder');
+    const alt = el.getAttribute && el.getAttribute('alt');
+    const tag = el.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+      // Check associated <label for="id">
+      if (el.id) {
+        try {
+          const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+          if (lbl && lbl.innerText) return cleanText(lbl.innerText);
+        } catch (e) {}
+      }
+      if (placeholder) return cleanText(placeholder);
+      if (title) return cleanText(title);
+      if (el.getAttribute('name')) return cleanText(el.getAttribute('name'));
+      if (tag === 'INPUT' && (el.type === 'submit' || el.type === 'button')) return cleanText(el.value);
+      return '';
+    }
+    if (tag === 'IMG') return cleanText(alt || title || '');
+    const txt = cleanText(el.innerText || el.textContent || '');
+    if (txt) return txt;
+    return cleanText(title || alt || placeholder || '');
+  }
+
+  // Passive CAPTCHA / Anti-Bot Detection (read-only signal, NEVER interacts with CAPTCHA)
+  function detectCaptcha() {
+    const bodyText = ((document.body && document.body.innerText) || '').slice(0, 4000).toLowerCase();
+    const titleText = (document.title || '').toLowerCase();
+    const textPatterns = [
+      'verify you are human',
+      'are you a human',
+      'are you a robot',
+      'i am not a robot',
+      'complete the captcha',
+      'security check to access',
+      'unusual traffic from your computer',
+      'just a moment...',
+      'checking if the site connection is secure',
+      'press & hold',
+      'press and hold to confirm',
+      'access to this page has been denied',
+      'please verify you are a human',
+      'bot detection',
+    ];
+    for (const pat of textPatterns) {
+      if (bodyText.includes(pat) || titleText.includes(pat)) {
+        return { detected: true, reason: `Visible challenge text: "${pat}"` };
+      }
+    }
+    const iframes = document.querySelectorAll('iframe');
+    for (const f of iframes) {
+      const src = (f.getAttribute('src') || '').toLowerCase();
+      const ft = (f.getAttribute('title') || '').toLowerCase();
+      const r = f.getBoundingClientRect();
+      if (r.width > 40 && r.height > 40 && (
+        src.includes('recaptcha') || src.includes('hcaptcha') ||
+        src.includes('challenges.cloudflare.com') || src.includes('arkoselabs') ||
+        src.includes('captcha-delivery.com') || ft.includes('recaptcha') ||
+        ft.includes('hcaptcha') || ft.includes('cloudflare')
+      )) {
+        return { detected: true, reason: `Visible anti-bot iframe: ${src.slice(0, 80) || ft}` };
+      }
+    }
+    return { detected: false, reason: '' };
+  }
+
+  const titleClean = cleanText(document.title || location.href, 120);
+  lines.push(`RootWebArea '${titleClean}'`);
+
+  const activeEl = document.activeElement;
+  const MAX_NODES = 1600;
+  let nodeCount = 0;
+
+  function walk(node, depth, hasInteractiveAncestor) {
+    if (nodeCount >= MAX_NODES) return;
+    if (!node) return;
+
+    if (node.nodeType === Node.TEXT_NODE) {
+      if (hasInteractiveAncestor) return;
+      const t = cleanText(node.nodeValue, 180);
+      if (t && t.length >= 2) {
+        const pad = ' '.repeat(Math.min(depth, 6));
+        lines.push(`${pad}StaticText '${t.replace(/'/g, "\\'")}'`);
+        nodeCount++;
+      }
+      return;
+    }
+
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const tag = node.tagName;
+    if (SKIP_TAGS.has(tag)) return;
+
+    let style;
+    try {
+      style = window.getComputedStyle(node);
+    } catch (e) {
+      return;
+    }
+    if (isHidden(node, style)) return;
+
+    const rect = node.getBoundingClientRect();
+    const hasSize = rect.width > 0 && rect.height > 0;
+    const inViewport = hasSize && rect.bottom > 0 && rect.top < vh && rect.right > 0 && rect.left < vw;
+    const interactive = hasSize && isInteractive(node, style, rect, hasInteractiveAncestor);
+    const role = inferRole(node);
+    const pad = ' '.repeat(Math.min(depth, 6));
+
+    let emittedInteractive = false;
+    if (interactive && tag !== 'OPTION') {
+      const bid = String(nextBid++);
+      node.setAttribute('data-skydive-bid', bid);
+      if (node === activeEl) focusedBid = bid;
+
+      const vis = inViewport ? 1.0 : 0.0;
+      props[bid] = {
+        bbox: [Math.round(rect.x), Math.round(rect.y), Math.round(rect.width), Math.round(rect.height)],
+        visibility: vis,
+        clickable: true,
+        set_of_marks: inViewport,
+      };
+
+      const name = getAccessibleName(node).replace(/'/g, "\\'");
+      const extras = [];
+      if (tag === 'INPUT' || tag === 'TEXTAREA') {
+        const val = cleanText(node.value || '', 80).replace(/'/g, "\\'");
+        if (val) extras.push(`value='${val}'`);
+        if (node.type === 'checkbox' || node.type === 'radio') {
+          extras.push(`checked=${node.checked ? 'True' : 'False'}`);
+        }
+      } else if (tag === 'SELECT') {
+        const selectedOpt = node.options && node.selectedIndex >= 0 ? node.options[node.selectedIndex] : null;
+        if (selectedOpt) {
+          extras.push(`value='${cleanText(selectedOpt.text, 60).replace(/'/g, "\\'")}'`);
+        }
+        if (node.options && node.options.length > 0) {
+          const optLabels = Array.from(node.options)
+            .slice(0, 20)
+            .map(o => cleanText(o.text, 40))
+            .filter(Boolean);
+          if (optLabels.length) extras.push(`options=[${optLabels.join(' | ')}]`);
+        }
+      }
+      const ariaChecked = node.getAttribute('aria-checked');
+      if (ariaChecked === 'true' || ariaChecked === 'false') extras.push(`checked=${ariaChecked}`);
+      const ariaExpanded = node.getAttribute('aria-expanded');
+      if (ariaExpanded === 'true' || ariaExpanded === 'false') extras.push(`expanded=${ariaExpanded}`);
+      const ariaSelected = node.getAttribute('aria-selected');
+      if (ariaSelected === 'true') extras.push(`selected=True`);
+      if (node.disabled || node.getAttribute('aria-disabled') === 'true') extras.push('disabled');
+      if (node === activeEl) extras.push('focused');
+      if (tag === 'A') {
+        const href = node.getAttribute('href') || '';
+        if (href && !href.startsWith('javascript:') && !href.startsWith('#')) {
+          extras.push(`href='${cleanText(href, 70).replace(/'/g, "\\'")}'`);
+        }
+      }
+
+      const extraStr = extras.length ? ' ' + extras.join(' ') : '';
+      lines.push(`${pad}[${bid}] ${role} '${name}'${extraStr}`);
+      nodeCount++;
+      emittedInteractive = true;
+    } else if (hasSize && (HEADING_TAGS.has(tag) || role === 'dialog' || role === 'alertdialog' || role === 'alert' || role === 'table')) {
+      const bid = String(nextBid++);
+      props[bid] = {
+        bbox: [Math.round(rect.x), Math.round(rect.y), Math.round(rect.width), Math.round(rect.height)],
+        visibility: inViewport ? 1.0 : 0.0,
+        clickable: false,
+        set_of_marks: false,
+      };
+      const name = HEADING_TAGS.has(tag) ? getAccessibleName(node).replace(/'/g, "\\'") : '';
+      lines.push(`${pad}[${bid}] ${role} '${name}'`);
+      nodeCount++;
+      if (HEADING_TAGS.has(tag)) return; // Already emitted heading text
+    }
+
+    // For leaf interactive tags (button, link without child controls, input, select), avoid duplicating their inner text nodes
+    if (emittedInteractive && (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON' || tag === 'A')) {
+      return;
+    }
+
+    if (node.shadowRoot) {
+      for (const child of node.shadowRoot.childNodes) {
+        walk(child, depth + 1, hasInteractiveAncestor || emittedInteractive);
+      }
+    }
+    for (const child of node.childNodes) {
+      walk(child, depth + 1, hasInteractiveAncestor || emittedInteractive);
+    }
+  }
+
+  if (document.body) {
+    walk(document.body, 1, false);
+  }
+
+  const captcha = detectCaptcha();
+  return {
+    axtree_txt: lines.join('\n'),
+    extra_element_properties: props,
+    focused_element_bid: focusedBid,
+    captcha_detected: captcha.detected,
+    captcha_reason: captcha.reason,
+  };
+}
+"""
+
+# Extracts clean readable full-page structured text, tables, and key links for research/data tasks.
+_EXTRACT_CONTENT_JS = r"""
+() => {
+  const parts = [];
+  parts.push(`Title: ${document.title || ''}`);
+  parts.push(`URL: ${location.href}`);
+
+  // Extract structured markdown-style tables first so pricing/spec comparisons stay crisp
+  const tables = Array.from(document.querySelectorAll('table')).slice(0, 6);
+  if (tables.length) {
+    parts.push('\n## Extracted Tables');
+    for (let ti = 0; ti < tables.length; ti++) {
+      const rows = Array.from(tables[ti].querySelectorAll('tr')).slice(0, 40);
+      const rowLines = [];
+      for (const r of rows) {
+        const cells = Array.from(r.querySelectorAll('th, td'))
+          .slice(0, 12)
+          .map(c => (c.innerText || '').replace(/\s+/g, ' ').trim());
+        if (cells.some(Boolean)) {
+          rowLines.push('| ' + cells.join(' | ') + ' |');
+        }
+      }
+      if (rowLines.length >= 2) {
+        parts.push(`\nTable ${ti + 1}:\n` + rowLines.join('\n'));
+      }
+    }
+  }
+
+  // Extract main article / body text
+  const mainEl = document.querySelector('main, article, [role="main"]') || document.body;
+  const rawText = (mainEl && mainEl.innerText) ? mainEl.innerText : '';
+  const cleanedLines = rawText
+    .split('\n')
+    .map(l => l.trim())
+    .filter(l => l.length > 0);
+  parts.push('\n## Page Text\n' + cleanedLines.join('\n').slice(0, 18000));
+  return parts.join('\n');
+}
+"""
+
+
+@dataclass
+class LiveEpisodeResult:
+    """Result of executing a single live-web task via LiveBrowserRunner."""
+
+    task_id: str
+    goal: str
+    final_result: str
+    steps: list[str]
+    screenshots_b64: list[str]
+    num_steps: int
+    duration_seconds: float
+    captcha_detected: bool = False
+    captcha_reason: str = ""
+    s2_calls: int = 0
+    total_prompt_tokens: int = 0
+    total_completion_tokens: int = 0
+    video_path: str = ""
+    error: str = ""
+    step_traces: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _parse_single_action_call(call_str: str) -> tuple[str, list[Any], dict[str, Any]]:
+    """Safely parse a Python-style BrowserGym action call via AST without eval()."""
+    tree = ast.parse(call_str.strip(), mode="eval")
+    if not isinstance(tree.body, ast.Call) or not isinstance(tree.body.func, ast.Name):
+        raise ValueError(f"Invalid action call: {call_str!r}")
+    fn_name = tree.body.func.id
+    args = [ast.literal_eval(a) for a in tree.body.args]
+    kwargs = {kw.arg: ast.literal_eval(kw.value) for kw in tree.body.keywords if kw.arg}
+    return fn_name, args, kwargs
+
+
+_SANDBOX_DUMMY_CONTENT = {
+    ".txt": b"MiniSkydive sandbox test upload file. Contains no personal data.\n",
+    ".csv": b"name,value\nsample,1\n",
+    ".json": b'{"sample": true}\n',
+    ".md": b"# Sample\nMiniSkydive sandbox test upload.\n",
+    ".html": b"<html><body><p>MiniSkydive sandbox test upload.</p></body></html>\n",
+    # Minimal valid 1x1 PNG
+    ".png": base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    ),
+    # Minimal valid one-page PDF
+    ".pdf": (
+        b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
+        b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n"
+    ),
+}
+
+
+def make_sandbox_upload_file(sandbox_dir: str | Path, requested: str) -> Path:
+    """Create a harmless dummy file inside `sandbox_dir` for an upload request.
+
+    Only the BASENAME of `requested` is honored, so real local/system files (e.g. `/etc/passwd`,
+    `~/.ssh/id_rsa`) can never be read or uploaded to third-party websites.
+    """
+    base = Path(str(requested or "").replace("\\", "/")).name.strip() or "sample.txt"
+    base = re.sub(r"[^A-Za-z0-9._-]+", "_", base).lstrip(".") or "sample.txt"
+    suffix = Path(base).suffix.lower()
+    if suffix not in _SANDBOX_DUMMY_CONTENT:
+        base = f"{Path(base).stem or 'sample'}.txt"
+        suffix = ".txt"
+    out_dir = Path(sandbox_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / base
+    out.write_bytes(_SANDBOX_DUMMY_CONTENT[suffix])
+    return out
+
+
+def _encode_screenshot_b64(img: Image.Image, *, max_width: int = 960, quality: int = 80) -> str:
+    """Encode screenshot to compact base64 JPEG for trace & judge efficiency."""
+    out = img.convert("RGB")
+    if max_width and out.width > max_width:
+        scale = max_width / float(out.width)
+        out = out.resize((max_width, max(1, int(round(out.height * scale)))), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    out.save(buf, format="JPEG", quality=quality, optimize=True)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+class LiveBrowserRunner:
+    """Executes MiniSkydiveBrowserCUAAgent in a live Playwright Chromium browser."""
+
+    def __init__(
+        self,
+        cfg: BrowserCUAConfig,
+        *,
+        headless: bool = True,
+        proxy_url: str | None = None,
+        viewport_width: int = 1280,
+        viewport_height: int = 720,
+        record_video_dir: str | None = None,
+        initial_url: str = "about:blank",
+        search_engine: str = "brave",
+        agent_factory: Any = None,
+    ):
+        self.cfg = cfg
+        self.headless = headless
+        self.proxy_url = (
+            proxy_url
+            if proxy_url is not None
+            else (os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy") or "")
+        )
+        self.viewport_width = viewport_width
+        self.viewport_height = viewport_height
+        self.record_video_dir = record_video_dir
+        self.initial_url = initial_url
+        self.search_engine = search_engine
+        self.agent_factory = agent_factory
+
+    def _build_search_url(self, query: str) -> str:
+        q = urllib.parse.quote_plus(str(query).strip())
+        if self.search_engine == "duckduckgo":
+            return f"https://duckduckgo.com/?q={q}"
+        if self.search_engine == "bing":
+            return f"https://www.bing.com/search?q={q}&setlang=en-US&cc=US"
+        # Brave Search renders full server-side organic results (Bing headless often renders a near-empty body)
+        return f"https://search.brave.com/search?q={q}"
+
+    def run_task(
+        self,
+        *,
+        task_id: str,
+        goal: str,
+        max_steps: int | None = None,
+        max_wall_seconds: float | None = None,
+    ) -> LiveEpisodeResult:
+        """Run one complete live-web episode synchronously (safe for ThreadPool/ProcessPool)."""
+        from playwright.sync_api import sync_playwright
+
+        t0 = time.perf_counter()
+        step_limit = max_steps or self.cfg.max_steps
+        agent = self.agent_factory(self.cfg) if self.agent_factory else MiniSkydiveBrowserCUAAgent(self.cfg)
+        agent.task_id = task_id
+        agent.goal_text = goal
+
+        steps_log: list[str] = []
+        screenshots_b64: list[str] = []
+        final_result = ""
+        last_error = ""
+        pending_page_text = ""
+        captcha_ever_detected = False
+        captcha_reason_ever = ""
+        video_path = ""
+
+        pages: list[Any] = []
+        active_idx = 0
+        import tempfile
+
+        upload_sandbox = Path(tempfile.mkdtemp(prefix="skydive_upload_sandbox_"))
+
+        def _prune_pages() -> Any:
+            nonlocal active_idx
+            alive = [p for p in pages if not p.is_closed()]
+            pages[:] = alive
+            if not pages:
+                raise RuntimeError("All browser pages were closed unexpectedly.")
+            active_idx = max(0, min(active_idx, len(pages) - 1))
+            return pages[active_idx]
+
+        def _capture_observation(page: Any) -> tuple[dict[str, Any], Image.Image | None, bool, str]:
+            # Wait briefly if page is still mid-DOM load
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=5000)
+            except Exception:
+                pass
+
+            url = page.url or "about:blank"
+            dom_data: dict[str, Any] = {
+                "axtree_txt": "RootWebArea 'Blank Page'\n StaticText 'Start by calling search_web(\"...\") or goto(\"https://...\").'",
+                "extra_element_properties": {},
+                "focused_element_bid": None,
+                "captcha_detected": False,
+                "captcha_reason": "",
+            }
+            if url != "about:blank":
+                try:
+                    dom_data = page.evaluate(_DOM_EXTRACT_JS)
+                except Exception as exc:
+                    dom_data["axtree_txt"] = f"RootWebArea '{url}'\n StaticText '(DOM extraction error: {exc})'"
+
+            shot_img: Image.Image | None = None
+            try:
+                png_bytes = page.screenshot(type="png", timeout=15000)
+                shot_img = Image.open(io.BytesIO(png_bytes)).convert("RGB")
+            except Exception:
+                shot_img = Image.new("RGB", (self.viewport_width, self.viewport_height), (255, 255, 255))
+
+            page_text_payload = pending_page_text
+            cap_det = bool(dom_data.get("captcha_detected", False))
+            cap_reason = str(dom_data.get("captcha_reason") or "")
+            if cap_det:
+                cap_banner = (
+                    f"[CAPTCHA / ANTI-BOT GATE DETECTED: {cap_reason}]\n"
+                    "STRICT RULE: DO NOT attempt to solve, click, or bypass this CAPTCHA/anti-bot check. "
+                    "Immediately call report_infeasible('Blocked by CAPTCHA / anti-bot verification on this site')."
+                )
+                page_text_payload = f"{cap_banner}\n\n{page_text_payload}".strip()
+
+            obs = {
+                "task_id": task_id,
+                "goal": goal,
+                "goal_object": [{"type": "text", "text": goal}],
+                "url": url,
+                "open_pages_urls": [p.url for p in pages if not p.is_closed()],
+                "active_page_index": [active_idx],
+                "focused_element_bid": dom_data.get("focused_element_bid"),
+                "axtree_txt": dom_data.get("axtree_txt") or "",
+                "extra_element_properties": dom_data.get("extra_element_properties") or {},
+                "screenshot": shot_img,
+                "last_action_error": last_error,
+                "page_text": page_text_payload,
+            }
+            return obs, shot_img, cap_det, cap_reason
+
+        def _execute_single_action(page: Any, call_str: str, obs: dict[str, Any]) -> tuple[bool, str, str]:
+            """Execute one parsed action. Returns `(is_terminal, terminal_text, extracted_text)`."""
+            nonlocal active_idx
+            fn, args, kwargs = _parse_single_action_call(call_str)
+
+            if fn == "send_msg_to_user":
+                msg = str(args[0]) if args else str(kwargs.get("text", ""))
+                return True, msg, ""
+            if fn == "report_infeasible":
+                reason = str(args[0]) if args else str(kwargs.get("reason", "Task reported infeasible"))
+                return True, f"INFEASIBLE: {reason}", ""
+
+            if fn == "noop":
+                wait_ms = float(args[0]) if args else float(kwargs.get("wait_ms", 1000))
+                page.wait_for_timeout(min(max(wait_ms, 100), 5000))
+                return False, "", ""
+
+            if fn == "goto":
+                target = str(args[0] if args else kwargs.get("url", "")).strip()
+                if target and not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", target):
+                    target = "https://" + target
+                page.goto(target, wait_until="domcontentloaded", timeout=25000)
+                page.wait_for_timeout(800)
+                return False, "", ""
+
+            if fn == "search_web":
+                query = str(args[0] if args else kwargs.get("query", "")).strip()
+                search_url = self._build_search_url(query)
+                page.goto(search_url, wait_until="domcontentloaded", timeout=25000)
+                page.wait_for_timeout(900)
+                return False, "", ""
+
+            if fn == "go_back":
+                page.go_back(wait_until="domcontentloaded", timeout=15000)
+                page.wait_for_timeout(600)
+                return False, "", ""
+
+            if fn == "go_forward":
+                page.go_forward(wait_until="domcontentloaded", timeout=15000)
+                page.wait_for_timeout(600)
+                return False, "", ""
+
+            if fn == "new_tab":
+                target = str(args[0] if args else kwargs.get("url", "about:blank")).strip()
+                new_p = page.context.new_page()
+                if new_p not in pages:
+                    pages.append(new_p)
+                active_idx = pages.index(new_p)
+                if target and target != "about:blank":
+                    if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", target):
+                        target = "https://" + target
+                    new_p.goto(target, wait_until="domcontentloaded", timeout=25000)
+                    new_p.wait_for_timeout(700)
+                return False, "", ""
+
+            if fn == "tab_focus":
+                idx = int(args[0] if args else kwargs.get("index", 0))
+                if 0 <= idx < len(pages) and not pages[idx].is_closed():
+                    active_idx = idx
+                    pages[active_idx].bring_to_front()
+                    pages[active_idx].wait_for_timeout(300)
+                else:
+                    raise ValueError(f"Tab index {idx} out of range (open tabs: {len(pages)})")
+                return False, "", ""
+
+            if fn == "tab_close":
+                if len(pages) > 1:
+                    closing = pages.pop(active_idx)
+                    try:
+                        closing.close()
+                    except Exception:
+                        pass
+                    active_idx = max(0, min(active_idx, len(pages) - 1))
+                    pages[active_idx].bring_to_front()
+                return False, "", ""
+
+            if fn == "scroll":
+                dx = float(args[0]) if len(args) > 0 else float(kwargs.get("delta_x", 0))
+                dy = float(args[1]) if len(args) > 1 else float(kwargs.get("delta_y", 500))
+                page.mouse.move(self.viewport_width / 2, self.viewport_height / 2)
+                page.mouse.wheel(dx, dy)
+                page.wait_for_timeout(450)
+                return False, "", ""
+
+            if fn == "scroll_to_top":
+                page.evaluate("() => window.scrollTo({top: 0, behavior: 'instant'})")
+                page.wait_for_timeout(300)
+                return False, "", ""
+
+            if fn == "scroll_to_bottom":
+                page.evaluate("() => window.scrollTo({top: document.body.scrollHeight, behavior: 'instant'})")
+                page.wait_for_timeout(450)
+                return False, "", ""
+
+            if fn == "extract_content":
+                extracted = str(page.evaluate(_EXTRACT_CONTENT_JS) or "")
+                return False, "", extracted
+
+            if fn == "mouse_click":
+                x = float(args[0])
+                y = float(args[1])
+                page.mouse.click(x, y)
+                page.wait_for_timeout(600)
+                return False, "", ""
+
+            if fn == "mouse_dblclick":
+                x = float(args[0])
+                y = float(args[1])
+                page.mouse.dblclick(x, y)
+                page.wait_for_timeout(500)
+                return False, "", ""
+
+            if fn == "mouse_move":
+                page.mouse.move(float(args[0]), float(args[1]))
+                page.wait_for_timeout(250)
+                return False, "", ""
+
+            if fn == "mouse_down":
+                if len(args) >= 2:
+                    page.mouse.move(float(args[0]), float(args[1]))
+                page.mouse.down()
+                return False, "", ""
+
+            if fn == "mouse_up":
+                if len(args) >= 2:
+                    page.mouse.move(float(args[0]), float(args[1]))
+                page.mouse.up()
+                return False, "", ""
+
+            if fn == "keyboard_press":
+                key = str(args[0] if args else kwargs.get("key", "Enter"))
+                page.keyboard.press(key)
+                page.wait_for_timeout(500)
+                return False, "", ""
+
+            if fn in ("keyboard_type", "keyboard_insert_text"):
+                txt = str(args[0] if args else kwargs.get("text", ""))
+                page.keyboard.type(txt, delay=15)
+                page.wait_for_timeout(350)
+                return False, "", ""
+
+            # Element-targeted actions (bid-based)
+            bid = str(args[0]) if args else str(kwargs.get("bid", ""))
+            loc = page.locator(f'[data-skydive-bid="{bid}"]').first
+            if loc.count() == 0:
+                raise ValueError(f"Element bid [{bid}] not found on current page.")
+
+            if fn == "scroll_element":
+                dy = float(args[1]) if len(args) > 1 else float(kwargs.get("delta_y", 500))
+                loc.evaluate(
+                    """(el, dy) => {
+                        let cur = el;
+                        while (cur && cur !== document.body) {
+                            if (cur.scrollHeight > cur.clientHeight + 8) {
+                                cur.scrollBy(0, dy);
+                                return;
+                            }
+                            cur = cur.parentElement;
+                        }
+                        window.scrollBy(0, dy);
+                    }""",
+                    dy,
+                )
+                page.wait_for_timeout(450)
+                return False, "", ""
+
+            if fn == "click":
+                try:
+                    loc.scroll_into_view_if_needed(timeout=4000)
+                    loc.click(timeout=6000)
+                except Exception:
+                    # Fallback for covered/custom React widgets: click bbox center or DOM click
+                    ep = (obs.get("extra_element_properties") or {}).get(bid)
+                    if ep and ep.get("bbox"):
+                        bx, by, bw, bh = ep["bbox"]
+                        page.mouse.click(bx + bw / 2.0, by + bh / 2.0)
+                    else:
+                        loc.evaluate("el => el.click()")
+                page.wait_for_timeout(750)
+                return False, "", ""
+
+            if fn == "dblclick":
+                loc.scroll_into_view_if_needed(timeout=4000)
+                loc.dblclick(timeout=6000)
+                page.wait_for_timeout(500)
+                return False, "", ""
+
+            if fn == "hover":
+                loc.scroll_into_view_if_needed(timeout=4000)
+                loc.hover(timeout=5000)
+                page.wait_for_timeout(350)
+                return False, "", ""
+
+            if fn == "focus":
+                loc.scroll_into_view_if_needed(timeout=4000)
+                loc.focus(timeout=5000)
+                page.wait_for_timeout(200)
+                return False, "", ""
+
+            if fn == "clear":
+                loc.scroll_into_view_if_needed(timeout=4000)
+                loc.click(timeout=5000)
+                loc.fill("", timeout=5000)
+                page.wait_for_timeout(250)
+                return False, "", ""
+
+            is_file_input = False
+            if fn in ("fill", "upload_file"):
+                try:
+                    is_file_input = bool(
+                        loc.evaluate("el => el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'file'")
+                    )
+                except Exception:
+                    is_file_input = False
+
+            if fn == "upload_file" or (fn == "fill" and is_file_input):
+                raw_name = args[1] if len(args) > 1 else kwargs.get("file", kwargs.get("value", "sample.txt"))
+                names = raw_name if isinstance(raw_name, (list, tuple)) else [raw_name]
+                files = [str(make_sandbox_upload_file(upload_sandbox, str(n))) for n in names]
+                if is_file_input:
+                    loc.set_input_files(files, timeout=6000)
+                else:
+                    with page.expect_file_chooser(timeout=6000) as fc_info:
+                        loc.click(timeout=5000)
+                    fc_info.value.set_files(files)
+                page.wait_for_timeout(500)
+                return False, "", ""
+
+            if fn == "fill":
+                val = str(args[1] if len(args) > 1 else kwargs.get("value", ""))
+                loc.scroll_into_view_if_needed(timeout=4000)
+                try:
+                    loc.fill(val, timeout=6000)
+                except Exception:
+                    loc.click(timeout=5000)
+                    page.keyboard.press("Meta+a" if os.uname().sysname == "Darwin" else "Control+a")
+                    page.keyboard.type(val, delay=15)
+                page.wait_for_timeout(450)
+                return False, "", ""
+
+            if fn == "select_option":
+                opt = str(args[1] if len(args) > 1 else kwargs.get("options", ""))
+                loc.scroll_into_view_if_needed(timeout=4000)
+                try:
+                    loc.select_option(label=opt, timeout=5000)
+                except Exception:
+                    try:
+                        loc.select_option(value=opt, timeout=3000)
+                    except Exception:
+                        # Fuzzy case-insensitive option label match
+                        matched = loc.evaluate(
+                            """(el, target) => {
+                                const t = target.toLowerCase();
+                                for (const o of el.options || []) {
+                                    if ((o.text || '').toLowerCase().includes(t) || (o.value || '').toLowerCase() === t) {
+                                        el.value = o.value;
+                                        el.dispatchEvent(new Event('change', {bubbles: true}));
+                                        return true;
+                                    }
+                                }
+                                return false;
+                            }""",
+                            opt,
+                        )
+                        if not matched:
+                            raise ValueError(f"Option {opt!r} not found in select [{bid}]")
+                page.wait_for_timeout(450)
+                return False, "", ""
+
+            if fn == "press":
+                key_comb = str(args[1] if len(args) > 1 else kwargs.get("key_comb", "Enter"))
+                loc.scroll_into_view_if_needed(timeout=4000)
+                loc.press(key_comb, timeout=5000)
+                page.wait_for_timeout(600)
+                return False, "", ""
+
+            if fn == "drag_and_drop":
+                to_bid = str(args[1] if len(args) > 1 else kwargs.get("to_bid", ""))
+                target_loc = page.locator(f'[data-skydive-bid="{to_bid}"]').first
+                loc.drag_to(target_loc, timeout=6000)
+                page.wait_for_timeout(500)
+                return False, "", ""
+
+            raise ValueError(f"Unsupported live-browser action: {fn!r}")
+
+        try:
+            with sync_playwright() as p:
+                launch_kwargs: dict[str, Any] = {
+                    "headless": self.headless,
+                    "args": ["--no-sandbox", "--disable-dev-shm-usage"],
+                }
+                if self.proxy_url:
+                    launch_kwargs["proxy"] = {"server": self.proxy_url}
+
+                browser = p.chromium.launch(**launch_kwargs)
+                ctx_kwargs: dict[str, Any] = {
+                    "viewport": {"width": self.viewport_width, "height": self.viewport_height},
+                    "user_agent": DEFAULT_USER_AGENT,
+                    "locale": "en-US",
+                    "timezone_id": "America/Los_Angeles",
+                    "ignore_https_errors": True,
+                }
+                if self.record_video_dir:
+                    Path(self.record_video_dir).mkdir(parents=True, exist_ok=True)
+                    ctx_kwargs["record_video_dir"] = self.record_video_dir
+                    ctx_kwargs["record_video_size"] = {
+                        "width": self.viewport_width,
+                        "height": self.viewport_height,
+                    }
+
+                context = browser.new_context(**ctx_kwargs)
+
+                def _on_new_page(new_p: Any) -> None:
+                    nonlocal active_idx
+                    if new_p not in pages:
+                        pages.append(new_p)
+                        active_idx = len(pages) - 1
+
+                context.on("page", _on_new_page)
+
+                first_page = context.new_page()
+                if first_page not in pages:
+                    pages.append(first_page)
+                active_idx = 0
+
+                if self.initial_url and self.initial_url != "about:blank":
+                    try:
+                        first_page.goto(self.initial_url, wait_until="domcontentloaded", timeout=25000)
+                        first_page.wait_for_timeout(700)
+                    except Exception as exc:
+                        last_error = f"Initial navigation error: {exc}"
+
+                wall_budget_hit = False
+                for step_num in range(1, step_limit + 1):
+                    if max_wall_seconds and (time.perf_counter() - t0) > max_wall_seconds:
+                        wall_budget_hit = True
+                        break
+                    page = _prune_pages()
+                    obs, shot_img, cap_det, cap_reason = _capture_observation(page)
+                    if cap_det:
+                        captcha_ever_detected = True
+                        if not captcha_reason_ever:
+                            captcha_reason_ever = cap_reason
+                    if shot_img is not None:
+                        screenshots_b64.append(_encode_screenshot_b64(shot_img))
+
+                    # Clear one-shot extracted text after feeding it into this observation
+                    pending_page_text = ""
+
+                    action_str, info = agent.act(obs)
+                    last_trace = agent.traces[-1] if agent.traces else None
+                    steps_log.append(
+                        f"Step {step_num} [{info.get('brain', 'S1')}] URL={obs['url']} | "
+                        f"Action: {action_str.replace(chr(10), ' ; ')} | "
+                        f"Thought: {(last_trace.thought if last_trace else '')[:220]}"
+                    )
+
+                    # Execute action(s) sequentially
+                    last_error = ""
+                    terminated = False
+                    for sub_call in [c.strip() for c in action_str.splitlines() if c.strip()]:
+                        page = _prune_pages()
+                        try:
+                            is_term, term_text, extracted = _execute_single_action(page, sub_call, obs)
+                            if extracted:
+                                pending_page_text = extracted
+                            if is_term:
+                                final_result = term_text
+                                terminated = True
+                                break
+                        except Exception as exc:
+                            last_error = f"{sub_call} failed: {type(exc).__name__}: {str(exc)[:240]}"
+                            break
+
+                    if terminated:
+                        # Capture final visual state for judge verification
+                        try:
+                            fin_page = _prune_pages()
+                            fin_png = fin_page.screenshot(type="png", timeout=10000)
+                            fin_img = Image.open(io.BytesIO(fin_png)).convert("RGB")
+                            screenshots_b64.append(_encode_screenshot_b64(fin_img))
+                        except Exception:
+                            pass
+                        break
+
+                if not final_result:
+                    # Reached step/wall budget without calling send_msg_to_user — summarize verified memory
+                    budget = f"wall-clock budget ({max_wall_seconds:.0f}s)" if wall_budget_hit else f"max_steps ({step_limit})"
+                    final_result = (
+                        f"Reached {budget} without explicit completion. "
+                        f"Working memory: {agent.working_memory or '(empty)'}"
+                    )
+
+                if self.record_video_dir:
+                    try:
+                        vid = pages[0].video if pages else None
+                        context.close()
+                        if vid is not None:
+                            video_path = str(vid.path())
+                    except Exception:
+                        try:
+                            context.close()
+                        except Exception:
+                            pass
+                else:
+                    context.close()
+                browser.close()
+
+        except Exception as exc:
+            return LiveEpisodeResult(
+                task_id=task_id,
+                goal=goal,
+                final_result=final_result or f"Runner error: {type(exc).__name__}: {exc}",
+                steps=steps_log,
+                screenshots_b64=screenshots_b64,
+                num_steps=len(steps_log),
+                duration_seconds=round(time.perf_counter() - t0, 2),
+                captcha_detected=captcha_ever_detected,
+                captcha_reason=captcha_reason_ever,
+                s2_calls=agent.s2_calls,
+                total_prompt_tokens=agent.total_prompt_tokens,
+                total_completion_tokens=agent.total_completion_tokens,
+                video_path=video_path,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+        finally:
+            agent.close()
+            import shutil
+
+            shutil.rmtree(upload_sandbox, ignore_errors=True)
+
+        return LiveEpisodeResult(
+            task_id=task_id,
+            goal=goal,
+            final_result=final_result,
+            steps=steps_log,
+            screenshots_b64=screenshots_b64,
+            num_steps=len(steps_log),
+            duration_seconds=round(time.perf_counter() - t0, 2),
+            captcha_detected=captcha_ever_detected,
+            captcha_reason=captcha_reason_ever,
+            s2_calls=agent.s2_calls,
+            total_prompt_tokens=agent.total_prompt_tokens,
+            total_completion_tokens=agent.total_completion_tokens,
+            video_path=video_path,
+            step_traces=[
+                {
+                    "step": t.step,
+                    "url": t.url,
+                    "action": t.action,
+                    "thought": t.thought,
+                    "memory": t.memory,
+                    "brain": t.brain,
+                    "s2_verdict": t.s2_verdict,
+                    "elapsed_ms": t.elapsed_ms,
+                }
+                for t in agent.traces
+            ],
+        )

@@ -40,6 +40,11 @@ ALLOWED_ACTIONS = frozenset(
         "tab_close",
         "tab_focus",
         "new_tab",
+        "search_web",
+        "scroll_element",
+        "scroll_to_top",
+        "scroll_to_bottom",
+        "extract_content",
     }
 )
 
@@ -56,6 +61,7 @@ _BID_FIRST_ARG_ACTIONS = frozenset(
         "press",
         "drag_and_drop",
         "upload_file",
+        "scroll_element",
     }
 )
 

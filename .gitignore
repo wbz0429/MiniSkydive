@@ -1,6 +1,7 @@
 # Python / virtualenvs
 .venv/
 .venv-real/
+.venv-bu/
 venv/
 __pycache__/
 *.py[cod]
@@ -21,6 +22,10 @@ autoresearch/logs/
 autoresearch_real/logs/
 autoresearch_real/results/
 autoresearch_real/visualizer/site/
+autoresearch_bu/vendor/
+autoresearch_bu/logs/
+autoresearch_bu/run_data/
+autoresearch_bu/results/
 *.log
 .env
 .env.local

@@ -425,4 +425,138 @@ def test_rua_v4_prev_and_curr_screenshot_attached() -> None:
     assert sum(1 for p in parts2 if p["type"] == "image_url") == 2
 
 
+def test_rua_v5_zero_trust_verifier_withholds_s1_memory() -> None:
+    """Zero-Trust S2 Verifier must strip S1's working_memory so S2 verifies raw page evidence."""
+    s1 = _FakeLLMClient(
+        [
+            json.dumps(
+                {
+                    "thought": "Finished!",
+                    "memory": "SECRET_HALLUCINATED_CLAIM_ALEXA_OK",
+                    "next_goal": "Done",
+                    "action": "send_msg_to_user('Invited Alex Rodriguez!')",
+                }
+            )
+        ]
+    )
+    s2 = _FakeLLMClient(
+        [
+            json.dumps(
+                {
+                    "approved": False,
+                    "reason": "Screen shows Alexa Richardson, not Alex Rodriguez.",
+                    "missing_steps": "Search for Alex Rodriguez.",
+                    "override_action": "fill('10', 'Alex Rodriguez')",
+                }
+            )
+        ]
+    )
+    cfg = BrowserCUAConfig(
+        arch="rua_dual_brain",
+        use_compact_axtree=True,
+        use_structured_memory=True,
+        use_s2_verifier=True,
+        use_zero_trust_verifier=True,
+        use_screenshot=False,
+    )
+    agent = MiniSkydiveBrowserCUAAgent(cfg, s1_client=s1, s2_client=s2)  # type: ignore[arg-type]
+    obs = {
+        "task_id": "zt-1",
+        "goal_object": [{"type": "text", "text": "Invite Alex Rodriguez to the job"}],
+        "url": "https://talent.example/messages",
+        "axtree_txt": "RootWebArea 'Messages'\n\t[10] textbox 'Search'\n\tStaticText 'Chat with Alexa Richardson'",
+        "extra_element_properties": {},
+        "last_action_error": "",
+    }
+    act, info = agent.act(obs)
+    assert act == "fill('10', 'Alex Rodriguez')"
+    assert info["brain"] == "S2_verify_reject"
+    # Verify S1's working_memory was NOT injected into S2 verifier prompt
+    s2_prompt_text = s2.calls[0]["messages"][1]["content"][0]["text"]
+    assert "SECRET_HALLUCINATED_CLAIM_ALEXA_OK" not in s2_prompt_text
+    assert "ZERO-TRUST ADVERSARIAL AUDIT PROTOCOL" in s2.calls[0]["messages"][0]["content"]
+
+
+def test_rua_placeholder_final_answer_is_rejected_then_real_answer_passes() -> None:
+    """send_msg_to_user('...') must never terminate an episode; a real answer then goes through."""
+    assert MiniSkydiveBrowserCUAAgent._is_placeholder_answer("send_msg_to_user('...')")
+    assert MiniSkydiveBrowserCUAAgent._is_placeholder_answer('send_msg_to_user("")')
+    assert MiniSkydiveBrowserCUAAgent._is_placeholder_answer("send_msg_to_user('<answer>')")
+    assert not MiniSkydiveBrowserCUAAgent._is_placeholder_answer("send_msg_to_user('Spotify CA: C$13.99')")
+    assert not MiniSkydiveBrowserCUAAgent._is_placeholder_answer("send_msg_to_user('42')")
+
+    s1 = _FakeLLMClient(
+        [
+            json.dumps({"thought": "done", "memory": "CA=C$13.99", "next_goal": "finish", "action": "send_msg_to_user('...')"}),
+            json.dumps({"thought": "done", "memory": "CA=C$13.99", "next_goal": "finish", "action": "send_msg_to_user('CA: C$13.99')"}),
+        ]
+    )
+    cfg = BrowserCUAConfig(arch="rua_dual_brain", use_structured_memory=True, use_screenshot=False)
+    agent = MiniSkydiveBrowserCUAAgent(cfg, s1_client=s1, s2_client=s1)  # type: ignore[arg-type]
+    obs = {
+        "task_id": "ph-1",
+        "goal_object": [{"type": "text", "text": "Find Spotify CA price"}],
+        "url": "https://www.spotify.com/ca-en/premium/",
+        "axtree_txt": "RootWebArea 'Premium'\n\tStaticText 'C$13.99/month'",
+        "extra_element_properties": {},
+        "last_action_error": "",
+    }
+    a1, i1 = agent.act(obs)
+    assert a1 == "noop(100)" and i1["brain"] == "guard_placeholder_answer"
+    a2, _ = agent.act(obs)
+    assert a2 == "send_msg_to_user('CA: C$13.99')"
+    second_prompt = s1.calls[1]["messages"][1]["content"][0]["text"]
+    assert "EMPTY or a placeholder" in second_prompt
+
+
+def test_rua_v5_crop_zoom_recovery_and_live_web_actions() -> None:
+    """Crop-Zoom attaches high-res zoomed crop on S2 stagnation, and live-web actions parse cleanly."""
+    assert sanitize_browsergym_action("search_web('python 3.13 release date')") == "search_web('python 3.13 release date')"
+    assert sanitize_browsergym_action("scroll_element(42, 600)") == "scroll_element('42', 600)"
+    assert sanitize_browsergym_action("extract_content()") == "extract_content()"
+    assert sanitize_browsergym_action("scroll_to_bottom()") == "scroll_to_bottom()"
+
+    s1 = _FakeLLMClient(
+        [
+            json.dumps({"thought": "try", "memory": "m", "next_goal": "click", "action": "click('10')"}),
+            json.dumps({"thought": "try again", "memory": "m", "next_goal": "click", "action": "click('10')"}),
+        ]
+    )
+    s2 = _FakeLLMClient(
+        [
+            json.dumps({"thought": "zoomed icon seen", "memory": "m", "next_goal": "coord click", "action": "mouse_click(250, 58)"})
+        ]
+    )
+    cfg = BrowserCUAConfig(
+        arch="rua_dual_brain",
+        live_web_mode=True,
+        use_compact_axtree=True,
+        use_structured_memory=True,
+        use_stagnation_recovery=True,
+        stagnation_threshold=2,
+        use_crop_zoom_recovery=True,
+        use_screenshot=True,
+    )
+    agent = MiniSkydiveBrowserCUAAgent(cfg, s1_client=s1, s2_client=s2)  # type: ignore[arg-type]
+    obs = {
+        "task_id": "cz-1",
+        "goal_object": [{"type": "text", "text": "Delete item"}],
+        "url": "https://web.example/",
+        "axtree_txt": "RootWebArea 'Web'\n\t[10] button ''",
+        "extra_element_properties": {"10": {"visibility": 1.0, "bbox": [230, 40, 40, 36], "clickable": True, "set_of_marks": True}},
+        "screenshot": Image.new("RGB", (1280, 720), (240, 240, 240)),
+        "last_action_error": "",
+    }
+    agent.act(obs)
+    agent.act(obs)
+    a3, i3 = agent.act(obs)
+    assert i3["brain"] == "S2_recover"
+    assert a3 == "mouse_click(250, 58)"
+    s2_parts = s2.calls[0]["messages"][1]["content"]
+    # Should include both current screenshot AND 2x Crop-Zoom image!
+    assert sum(1 for p in s2_parts if p["type"] == "image_url") == 2
+    assert any("2x Crop-Zoom" in str(p.get("text", "")) for p in s2_parts if p["type"] == "text")
+
+
+
 
