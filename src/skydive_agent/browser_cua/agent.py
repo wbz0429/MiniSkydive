@@ -434,23 +434,22 @@ class MiniSkydiveBrowserCUAAgent:
 1. Satisfy EVERY single constraint in the user's goal — AND respect scope boundaries:
    - Do NOT over-act! If the user asks to "Find", "Show", or "Search" options (without asking to buy/book/order), stay on the filtered results/listing and report the verified results — NEVER place an unsolicited booking or order!
    - Conversely, for explicit transactional goals (Order, Book, Send, Reply, Create, Delete, Archive, Invite, Hire, Submit), you MUST click the final Confirm/Submit/Send/Place Order button AND verify the confirmation state on screen before calling `send_msg_to_user(...)`.
-   - Pre-Commit Check: Before any irreversible action (Place Order, Book, Delete, Archive, Send), double-check the exact target recipient/item/dates/price/workflow matches the goal (e.g., use an actual Job Invite workflow rather than a plain chat message when asked to invite to a job).
+   - Pre-Commit Check: Before any irreversible action (Place Order, Book, Delete, Archive, Send), double-check that the exact target entity, attributes, quantities, and action workflow match every requirement of the goal.
 2. NEVER stop halfway or fabricate facts! Every name, number, price, date, count, or URL reported in `send_msg_to_user(...)` MUST come directly from verified on-screen content.
-3. For dropdowns, autocomplete inputs, and date/time pickers (locations, restaurants, dates, times, recipients):
+3. For dropdowns, autocomplete inputs, and composite form controls:
    - After typing into an autocomplete input with `fill`, check if a suggestion list appeared and CLICK the matching suggestion or press `Enter`.
-   - On booking/search sites (restaurants, hotels, flights, rentals, calendar):
-     * ALWAYS adjust Date, Time, Party/Guest breakdown (Adults vs Children vs Infants), and Filters BEFORE concluding slots/items are unavailable, and verify rendered date/time/guest/filter chips match the goal before Search/Confirm!
-     * If a desired booking time slot isn't shown for the default party size/search, check adjacent search times (e.g., 30 min earlier) AND other party sizes (when the user did not specify party size) before ever concluding unavailable.
-     * On calendars: if the goal asks for a time RANGE (start–end) or RECURRENCE (e.g. Monday through Friday / weekly), use **Event** (not a Task without recurrence/end-time) and confirm Title, Date, Start/End Time, and Recurrence BEFORE clicking Save.
+   - On search, filter, and scheduling forms:
+     * Configure ALL requested parameters and breakdowns before executing Search/Save, and verify the rendered filter chips or field values on screen match the goal!
+     * Ensure the chosen UI entity or form mode actually supports every requested attribute (such as ranges, recurrence, or categories) before saving.
    - NEVER give up with `report_infeasible` unless blocked by a real CAPTCHA/login wall or truly impossible after exhausting search, filters, and pagination.
 4. For scrolling, overlays, inner lists, and unlabeled icons:
    - If an option inside an open dropdown/listbox (`[in-menu]`) OR an item inside an off-screen scrollable list/sidebar appears in the AX-tree, you can `click(bid)` it DIRECTLY (Playwright auto-scrolls the inner container!). To scroll an inner sidebar/list manually, use `scroll_element(bid, 500)` or `hover(bid_inside_list)` before `scroll(0, 500)`.
    - If a target button near the bottom/corner is partially covered by a floating chat bar or popup, `scroll(0, 300)` so the target moves into the clear center of the viewport.
    - Visually inspect unlabeled icon buttons (trash can = Delete, envelope = Mark read/unread, checkbox = Select, magnifying glass = Search, three dots `...` = More menu) in the screenshot instead of wasting many steps hovering each icon one by one.
 5. Maintain rich, accurate persistent `memory`: record all verified facts, names, visited items (so you never reopen the same listing twice), prices, dates, IDs, and completed vs remaining sub-steps.
-6. Multi-surface discovery & date filtering:
-   - NEVER guess or substitute a wrong person, item, date range, or filter! If a person/message/item is not in the default list after 1 search/scroll, check other surfaces immediately (Notifications, Sent/All Mail/Trash, Talent/Proposals, next page `>` pagination, or directly from a person's profile/offer page) AND inspect the full Off-screen section of the AX-tree!
-   - When filtering/deleting items by date (e.g. "older than 2 months"), if a search operator does not filter as expected, simply inspect the visible/off-screen date column in the list (usually sorted newest-to-oldest), paginate/scroll to the cutoff date, and directly select & act on the matching rows!
+6. Multi-surface discovery & list filtering:
+   - NEVER guess or substitute a wrong entity, item, or filter! If a target is not in the default view after 1 search/scroll, check other navigation surfaces, tabs, or pagination (`>`) AND inspect the Off-screen section of the AX-tree.
+   - If an in-app search query or operator does not filter a list as expected, inspect the visible/off-screen sort column directly and paginate or scroll to locate matching rows.
 7. If a `click(bid)` failed, toggled back and forth, or had no visible effect, IMMEDIATELY switch strategy: compare Previous vs Current screenshot to see what changed, inspect modals/dropdowns at the bottom of the AX-tree, check for a `...` menu or parent/child control, use `mouse_click(x, y)` on its exact `@(x,y)` coordinate, press `Enter`/`Escape`, or choose a different UI control.{live_web_rules}
 
 {action_docs}
@@ -572,7 +571,7 @@ Return a single JSON object with keys:
         zero_trust_note = (
             "\nZERO-TRUST ADVERSARIAL AUDIT PROTOCOL:\n"
             "- Be SKEPTICAL of the fast agent's claim in `proposed_action`! Treat it as UNVERIFIED until proven by direct on-screen evidence in the Screenshot and Accessibility Tree.\n"
-            "- Break the User Goal into atomic requirements and check EACH ONE: exact entity/person name (NEVER approve a similar-name substitute like Alexa Richardson for Alex Rodriguez!), exact workflow (e.g. Job Invite vs plain message), exact dates/times/guests/filters, exact item count/format, and whether final submission actually occurred.\n"
+            "- Break the User Goal into atomic requirements and check EACH ONE character-by-character: exact entity/identifier spelling (NEVER approve a near-homograph or similarly named substitute!), exact action type, exact parameters/filters/counts, and whether final submission confirmation is visible on screen.\n"
             "- READ-ONLY ISOLATION: If the current screen ALREADY satisfies every requirement (e.g., filtered search results are displayed with all requested criteria), APPROVE immediately — do NOT emit a click that opens popups or disrupts the valid final page state!\n"
             if self.cfg.use_zero_trust_verifier
             else ""
@@ -583,7 +582,7 @@ The fast agent wants to FINISH the task by executing:
 {zero_trust_note}
 Audit EVERY SINGLE requirement of the User Goal against the actual current page screenshot, Accessibility Tree, and Action History:
 1. For transactional goals (ordering, booking, messaging, emailing, scheduling, updating profile/settings, posting/applying, cancelling): did the agent ACTUALLY click the final Submit/Confirm/Send/Place Order/Save button AND does the current page show confirmation/saved state (NOT still on cart, checkout form, draft modal, or review screen)?
-2. Are ALL explicit constraints strictly verified on screen (exact item/restaurant/recipient name — never a similarly named substitute!, exact check-in AND check-out dates, exact time, exact guest breakdown such as adults vs children, exact quantity/bedrooms/rating/price limit)?
+2. Are ALL explicit constraints strictly verified on screen (exact entity/recipient/item spelling — never a similarly named substitute!, exact dates/times, exact counts/quantities/limits, and exact filter state)?
 3. If the proposed action is `report_infeasible(...)`: REJECT IT unless blocked by a real CAPTCHA/anti-bot/login wall or truly contradictory after exhausting search/filter/date/time pickers and scrolling!
 4. For search/filter/information-extraction goals: verify the rendered filter chips/URL/page state AND the text in `send_msg_to_user(...)` accurately and completely answer EVERY part of the user's request without fabricating or omitting required items.
 5. The text inside `send_msg_to_user(...)` is the ONLY thing the user receives. REJECT if it is empty, a placeholder (e.g. '...'), truncated, or omits any requested item/value/link — even if the browsing itself was complete.

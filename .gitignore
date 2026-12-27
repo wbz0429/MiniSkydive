@@ -26,6 +26,7 @@ autoresearch_bu/vendor/
 autoresearch_bu/logs/
 autoresearch_bu/run_data/
 autoresearch_bu/results/
+skydive_webbench/logs/
 *.log
 .env
 .env.local

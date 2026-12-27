@@ -411,6 +411,7 @@ class LiveEpisodeResult:
     video_path: str = ""
     error: str = ""
     step_traces: list[dict[str, Any]] = field(default_factory=list)
+    visited_urls: list[str] = field(default_factory=list)
 
 
 def _parse_single_action_call(call_str: str) -> tuple[str, list[Any], dict[str, Any]]:
@@ -530,6 +531,7 @@ class LiveBrowserRunner:
 
         steps_log: list[str] = []
         screenshots_b64: list[str] = []
+        visited_urls: list[str] = []
         final_result = ""
         last_error = ""
         pending_page_text = ""
@@ -899,7 +901,10 @@ class LiveBrowserRunner:
                     "args": ["--no-sandbox", "--disable-dev-shm-usage"],
                 }
                 if self.proxy_url:
-                    launch_kwargs["proxy"] = {"server": self.proxy_url}
+                    launch_kwargs["proxy"] = {
+                        "server": self.proxy_url,
+                        "bypass": "127.0.0.1,localhost",
+                    }
 
                 browser = p.chromium.launch(**launch_kwargs)
                 ctx_kwargs: dict[str, Any] = {
@@ -919,17 +924,33 @@ class LiveBrowserRunner:
 
                 context = browser.new_context(**ctx_kwargs)
 
+                def _record_url(u: str) -> None:
+                    if u and u != "about:blank" and (not visited_urls or visited_urls[-1] != u):
+                        visited_urls.append(u)
+
+                def _attach_nav_tracker(p_obj: Any) -> None:
+                    def _on_nav(frame: Any) -> None:
+                        try:
+                            if frame == p_obj.main_frame:
+                                _record_url(frame.url)
+                        except Exception:
+                            pass
+
+                    p_obj.on("framenavigated", _on_nav)
+
                 def _on_new_page(new_p: Any) -> None:
                     nonlocal active_idx
                     if new_p not in pages:
                         pages.append(new_p)
                         active_idx = len(pages) - 1
+                        _attach_nav_tracker(new_p)
 
                 context.on("page", _on_new_page)
 
                 first_page = context.new_page()
                 if first_page not in pages:
                     pages.append(first_page)
+                    _attach_nav_tracker(first_page)
                 active_idx = 0
 
                 if self.initial_url and self.initial_url != "about:blank":
@@ -946,6 +967,7 @@ class LiveBrowserRunner:
                         break
                     page = _prune_pages()
                     obs, shot_img, cap_det, cap_reason = _capture_observation(page)
+                    _record_url(str(obs.get("url") or ""))
                     if cap_det:
                         captcha_ever_detected = True
                         if not captcha_reason_ever:
@@ -1031,6 +1053,7 @@ class LiveBrowserRunner:
                 total_completion_tokens=agent.total_completion_tokens,
                 video_path=video_path,
                 error=f"{type(exc).__name__}: {exc}",
+                visited_urls=visited_urls,
             )
         finally:
             agent.close()
@@ -1065,4 +1088,5 @@ class LiveBrowserRunner:
                 }
                 for t in agent.traces
             ],
+            visited_urls=visited_urls,
         )
