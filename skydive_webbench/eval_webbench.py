@@ -84,21 +84,34 @@ def _pin_proxy_env(proxy: str) -> None:
 
 def resolve_split(split: str) -> list[TaskSpec]:
     by_id = {t.task_id: t for t in TASKS}
-    if split == "all30":
+    if split in ("all30", "core30"):
+        return [t for t in TASKS if t.tier == "core"]
+    if split == "hard15":
+        return [t for t in TASKS if t.tier == "hard"]
+    if split == "all45":
         return list(TASKS)
     if split == "local24":
-        return [t for t in TASKS if t.env_kind == "local"]
+        return [t for t in TASKS if t.tier == "core" and t.env_kind == "local"]
     if split == "public6":
+        return [t for t in TASKS if t.tier == "core" and t.env_kind == "public"]
+    if split == "local":
+        return [t for t in TASKS if t.env_kind == "local"]
+    if split == "public":
         return [t for t in TASKS if t.env_kind == "public"]
     if split.startswith("axis:"):
         ax = split.split(":", 1)[1].strip()
         if ax not in AXES:
             raise ValueError(f"Unknown axis {ax!r}; expected one of {AXES}")
         return [t for t in TASKS if t.axis == ax]
+    if split.startswith("hard_axis:"):
+        ax = split.split(":", 1)[1].strip()
+        if ax not in AXES:
+            raise ValueError(f"Unknown axis {ax!r}; expected one of {AXES}")
+        return [t for t in TASKS if t.tier == "hard" and t.axis == ax]
     if split.startswith("task:"):
         ids = [x.strip() for x in split.split(":", 1)[1].split(",") if x.strip()]
         return [by_id[i] for i in ids]
-    raise ValueError("split must be all30 | local24 | public6 | axis:<axis> | task:<id,...>")
+    raise ValueError("split must be core30 (all30) | hard15 | all45 | local24 | public6 | axis:<axis> | hard_axis:<axis> | task:<id,...>")
 
 
 def format_task_prompt(task: TaskSpec, start_url: str) -> str:

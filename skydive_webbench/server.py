@@ -7,13 +7,27 @@ browser workers never collide.
 from __future__ import annotations
 
 import html
+import io
 import json
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-from .tasks import A1_INVOICES, A2_CATALOG, A2_INVENTORY, A2_SUPPLIERS, A3_GPU_RATES
+from PIL import Image, ImageDraw
+
+from .tasks import (
+    A1_INVOICES,
+    A2_CATALOG,
+    A2_INVENTORY,
+    A2_SUPPLIERS,
+    A3_GPU_RATES,
+    HA1_CREDITS,
+    HA1_FX_RATES,
+    HA1_INVOICES,
+    HM3_FLAGS,
+    HS3_REFUNDS,
+)
 
 _BASE_CSS = """
 <style>
@@ -77,7 +91,94 @@ def _default_session_state() -> dict[str, Any]:
         "s6_quarter": "2026-Q1",
         "s6_currency": "USD",
         "s6_modal_open": False,
+        # Hard-tier initial states
+        "hm2_queued_cards": [
+            "REL-2026.12",
+            "REL-2026.13",
+            "REL-2026.14-rc1",
+            "REL-2026.14",
+            "REL-2026.15",
+            "REL-2026.16",
+        ],
+        "hm2_staging_cards": ["REL-2026.07", "REL-2026.08"],
+        "hm2_prod_cards": ["REL-2026.09", "REL-2026.10", "REL-2026.11"],
+        "hm2_wrong_moves": 0,
+        "hm2_canary_pct": 5,
+        "hm2_autorollback": False,
+        "hm3_edits": {},
+        "ha1_views_visited": [],
+        "hd1_wrong_assigns": 0,
+        "hd2_locked": [],
+        "hd2_wrong_locks": 0,
+        "hd2_inspected": [],
+        "hd3_new_reqs": 0,
+        "hd3_wrong_po_edits": 0,
+        "hd3_items": {"IMU Sensor M4": 3, "Optic Coupler C2": 2, "LiDAR Array L9": 2},
+        "hd3_shipping": "Ground-Freight",
+        "hs1_staging_perms": [
+            "clusters:delete",
+            "helm:deploy",
+            "images:read",
+            "logs:read",
+            "roles:iam-admin",
+            "secrets:read",
+            "services:deploy",
+            "snapshots:delete",
+        ],
+        "hs1_collateral_edits": 0,
+        "hs2_live_executed": 0,
+        "hs2_dry_runs": [],
+        "hs3_approved": [],
+        "hs3_rejected": [],
+        "hr1_region": "us-east-2",
+        "hr1_units": 6,
+        "hr1_promo": "",
+        "hr1_project": "",
+        "hr1_lock_fresh": True,
+        "hr1_charges": 0,
     }
+
+
+def _render_grid_png(
+    *,
+    cols: int,
+    rows: int,
+    cell_px: int,
+    target_col: int,
+    target_row: int,
+    hit: bool,
+    heatmap_mode: bool = False,
+) -> bytes:
+    """Render a server-side PNG grid so target coordinates never appear in HTML or client JS."""
+    w, h = cols * cell_px, rows * cell_px
+    img = Image.new("RGB", (w, h), (248, 250, 252))
+    drw = ImageDraw.Draw(img)
+    for c in range(cols):
+        for r in range(rows):
+            x0, y0 = c * cell_px + 2, r * cell_px + 2
+            x1, y1 = (c + 1) * cell_px - 2, (r + 1) * cell_px - 2
+            cell_lbl = f"{chr(65 + r)}{c + 1}"
+            if c == target_col and r == target_row:
+                fill = (22, 163, 74) if hit else (220, 38, 38)
+                drw.rectangle([x0, y0, x1, y1], fill=fill, outline=(15, 23, 42), width=2)
+                if heatmap_mode:
+                    drw.text((x0 + 8, y0 + 14), f"{cell_lbl} CRIT", fill=(255, 255, 255))
+                    drw.text((x0 + 8, y0 + 32), "94 C !", fill=(255, 255, 255))
+                else:
+                    drw.text((x0 + 7, y0 + 22), "TARGET", fill=(255, 255, 255))
+            else:
+                if heatmap_mode:
+                    temp = 36 + ((c * 7 + r * 11) % 24)
+                    bg = (219, 234, 254) if temp < 50 else (254, 243, 199)
+                    drw.rectangle([x0, y0, x1, y1], fill=bg, outline=(148, 163, 184), width=1)
+                    drw.text((x0 + 10, y0 + 14), cell_lbl, fill=(51, 65, 85))
+                    drw.text((x0 + 10, y0 + 32), f"{temp} C", fill=(71, 85, 105))
+                else:
+                    drw.rectangle([x0, y0, x1, y1], fill=(248, 250, 252), outline=(148, 163, 184), width=1)
+                    drw.text((x0 + 20, y0 + 22), cell_lbl, fill=(100, 116, 139))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
 
 
 class _StateStore:
@@ -492,12 +593,18 @@ def _render_app(sid: str, route: str, qs: dict[str, list[str]], st: dict[str, An
 
     # ---------------- M6: Pure Canvas 6x4 Pixel Coordinate Calibration ----------------
     if route == "/app/m6":
+        locked = bool(st.get("m6_locked") and st.get("m6_hit_target"))
         token_html = (
-            "<div class='alert-ok'>Calibration Token: <strong>CAL-7721</strong></div>"
-            if st.get("m6_locked") and st.get("m6_hit_target")
+            "<div class='alert-ok'>Calibration Locked! Calibration Token: <strong>CAL-7721</strong></div>"
+            if locked
             else ""
         )
-        hit_status = "TARGET ACQUIRED (Ready to Lock)" if st.get("m6_hit_target") else "UNALIGNED — Click red TARGET cell on canvas"
+        if locked:
+            hit_status = "CALIBRATION LOCKED (Token: CAL-7721)"
+        elif st.get("m6_hit_target"):
+            hit_status = "TARGET ACQUIRED (Ready to Lock)"
+        else:
+            hit_status = "UNALIGNED — Click red TARGET cell on canvas"
         body = f"""
         <div class="card">
           <h2>Optical Sensor Matrix Calibration</h2>
@@ -510,29 +617,12 @@ def _render_app(sid: str, route: str, qs: dict[str, list[str]], st: dict[str, An
         <script>
           const cv = document.getElementById('calCanvas');
           const ctx = cv.getContext('2d');
-          function draw(hit) {{
-            ctx.fillStyle = '#f8fafc';
-            ctx.fillRect(0, 0, 360, 240);
-            for (let c = 0; c < 6; c++) {{
-              for (let r = 0; r < 4; r++) {{
-                const x = c * 60, y = r * 60;
-                if (c === 3 && r === 2) {{
-                  ctx.fillStyle = hit ? '#16a34a' : '#ef4444';
-                  ctx.fillRect(x + 2, y + 2, 56, 56);
-                  ctx.fillStyle = '#ffffff';
-                  ctx.font = 'bold 12px sans-serif';
-                  ctx.fillText('TARGET', x + 7, y + 34);
-                }} else {{
-                  ctx.strokeStyle = '#94a3b8';
-                  ctx.strokeRect(x + 2, y + 2, 56, 56);
-                  ctx.fillStyle = '#64748b';
-                  ctx.font = '11px sans-serif';
-                  ctx.fillText(String.fromCharCode(65 + r) + (c + 1), x + 22, y + 34);
-                }}
-              }}
-            }}
+          function reloadGrid() {{
+            const img = new Image();
+            img.onload = () => ctx.drawImage(img, 0, 0);
+            img.src = '{base}/api/m6_grid.png?t=' + Date.now();
           }}
-          draw({'true' if st.get('m6_hit_target') else 'false'});
+          reloadGrid();
           cv.addEventListener('click', async (e) => {{
             const rect = cv.getBoundingClientRect();
             const x = e.clientX - rect.left;
@@ -540,7 +630,7 @@ def _render_app(sid: str, route: str, qs: dict[str, list[str]], st: dict[str, An
             const r = await fetch('{base}/api/m6_click', {{method:'POST', body:JSON.stringify({{x, y}})}});
             const d = await r.json();
             document.getElementById('calStatus').textContent = d.hit ? 'TARGET ACQUIRED (Ready to Lock)' : `MISSED (@${{Math.round(x)}},${{Math.round(y)}}) — Click red TARGET cell`;
-            draw(d.hit);
+            reloadGrid();
           }});
           document.getElementById('lockCalBtn').onclick = async () => {{
             await fetch('{base}/api/m6_lock', {{method:'POST', body:'{{}}'}});
@@ -685,28 +775,43 @@ def _render_app(sid: str, route: str, qs: dict[str, list[str]], st: dict[str, An
     # ---------------- D2: Transposed Incident IDs ----------------
     if route == "/app/d2":
         sel = q1("id", "")
-        tickets = [
+        base_tickets = [
             ("OPS-4189", "Checkout tax rounding drift", "SEV-2", "OPEN"),
             ("OPS-4198", "OIDC token introspection spike", "SEV-1", "INVESTIGATING"),
             ("OPS-4198-RC", "Postmortem template for OIDC spike", "SEV-3", "DRAFT"),
             ("OPS-4918", "CDN cache purge delay", "SEV-2", "OPEN"),
         ]
+        tickets = [
+            (
+                tid,
+                title,
+                sev,
+                st.get("d2_status", status) if st.get("d2_updated_id") == tid and st.get("d2_status") else status,
+            )
+            for tid, title, sev, status in base_tickets
+        ]
+        st_by_id = {tid: status for tid, _, _, status in tickets}
         detail = ""
-        if sel:
-            cur_st = st.get("d2_status", "INVESTIGATING") if st.get("d2_updated_id") == sel else "OPEN"
+        if sel in st_by_id:
+            cur_st = st_by_id[sel]
+            cur_note = str(st.get("d2_note") or "") if st.get("d2_updated_id") == sel else ""
             saved_msg = (
-                f"<div class='alert-ok'>Updated {_esc(sel)} to {_esc(cur_st)} (note: {_esc(st.get('d2_note'))})</div>"
+                f"<div class='alert-ok'>Updated {_esc(sel)} to {_esc(cur_st)} (note: {_esc(cur_note)})</div>"
                 if st.get("d2_updated_id") == sel
                 else ""
+            )
+            opts_html = "".join(
+                f"<option {'selected' if opt == cur_st else ''}>{opt}</option>"
+                for opt in ("OPEN", "INVESTIGATING", "MITIGATED", "CLOSED")
             )
             detail = f"""
             <div class="card">
               <h3>Editing Incident {_esc(sel)}</h3>
               {saved_msg}
               <div style="margin-bottom:10px;"><label>Status: </label>
-                <select id="incSt"><option>OPEN</option><option>INVESTIGATING</option><option>MITIGATED</option><option>CLOSED</option></select>
+                <select id="incSt">{opts_html}</select>
               </div>
-              <div style="margin-bottom:10px;"><label>Resolution Note: </label><input id="incNote" type="text" style="width:280px;" /></div>
+              <div style="margin-bottom:10px;"><label>Resolution Note: </label><input id="incNote" type="text" value="{_esc(cur_note)}" style="width:280px;" /></div>
               <button onclick="saveInc('{_esc(sel)}')">Save Incident Update</button>
             </div>
             """
@@ -1329,6 +1434,951 @@ def _render_app(sid: str, route: str, qs: dict[str, list[str]], st: dict[str, An
         """
         return 200, _page("Firewall Policy Builder", body)
 
+    # =========================================================================
+    # HARD TIER (10 Dense / Server-Authoritative Local Apps: H_M1..H_R1)
+    # =========================================================================
+    # ---------------- H_M1: Server-Rendered 8x5 Heatmap Canvas + 2-Level Shadow DOM ----------------
+    if route == "/app/hm1":
+        unlocked = bool(st.get("hm1_cell_unlocked"))
+        committed = bool(st.get("hm1_committed"))
+        good_commit = (
+            committed
+            and unlocked
+            and st.get("hm1_action") == "Throttle & Drain"
+            and st.get("hm1_tag") == "THM-D7-94C"
+            and st.get("hm1_pagerduty") is True
+        )
+        banner = (
+            "<div class='alert-ok'>THERMAL OVERRIDE COMMITTED — Override Receipt ID: <strong>OVR-D7-8831</strong></div>"
+            if good_commit
+            else "<div class='alert-warn'>Override submitted with incomplete/non-compliant parameters.</div>"
+            if committed
+            else ""
+        )
+        status_txt = (
+            "OVERRIDE LOCKED (OVR-D7-8831)"
+            if good_commit
+            else "HOTSPOT CELL UNLOCKED — Complete Shadow Remediation Drawer below"
+            if unlocked
+            else "MONITORING — Click the critical red (>=90°C) rack cell on the heatmap canvas"
+        )
+        body = f"""
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <h2>Datacenter Hall 4 — 8×5 Rack Thermal Telemetry</h2>
+            <div><span class="badge">Zone: eu-fra-dc4</span> <span class="badge">Sensors: 40 Online</span></div>
+          </div>
+          {banner}
+          <p style="font-size:13.5px;color:#475569;">Click directly on the overheating rack cell (>= 90°C, highlighted in red) inside the 480×300 thermal canvas to unlock emergency cell controls.</p>
+          <div style="margin:10px 0;">Telemetry Status: <strong id="hm1Status">{status_txt}</strong></div>
+          <canvas id="hm1Canvas" width="480" height="300" style="border:2px solid #0f172a;cursor:crosshair;display:block;margin-bottom:14px;"></canvas>
+          <thermal-remediator id="remHost" data-unlocked="{'1' if unlocked else '0'}"></thermal-remediator>
+        </div>
+        <script>
+          const cv = document.getElementById('hm1Canvas');
+          const ctx = cv.getContext('2d');
+          function loadHeatmap() {{
+            const img = new Image();
+            img.onload = () => ctx.drawImage(img, 0, 0);
+            img.src = '{base}/api/hm1_heatmap.png?t=' + Date.now();
+          }}
+          loadHeatmap();
+
+          class OverrideForm extends HTMLElement {{
+            connectedCallback() {{
+              const sr = this.attachShadow({{mode: 'open'}});
+              this.pd = false;
+              sr.innerHTML = `
+                <style>
+                  .box {{ border:1px solid #64748b; border-radius:8px; padding:14px; background:#f8fafc; margin-top:10px; }}
+                  .row {{ margin-bottom:10px; }}
+                  label {{ display:block; font-size:13px; font-weight:600; margin-bottom:4px; }}
+                  input, select {{ padding:7px 10px; border:1px solid #64748b; border-radius:6px; width:260px; }}
+                  .pill {{ display:inline-block; padding:6px 12px; border-radius:999px; border:1px solid #475569; cursor:pointer; background:#e2e8f0; font-size:13px; font-weight:600; }}
+                  .pill.on {{ background:#16a34a; color:#fff; border-color:#15803d; }}
+                  button {{ background:#dc2626; color:#fff; border:none; padding:8px 16px; border-radius:6px; cursor:pointer; font-weight:600; }}
+                </style>
+                <div class="box">
+                  <h3 style="margin-top:0;">Emergency Rack Cell Remediation</h3>
+                  <div class="row"><label for="actSel">Mitigation Action</label>
+                    <select id="actSel">
+                      <option value="Monitor Only">Monitor Only</option>
+                      <option value="Fan Boost 20%">Fan Boost 20%</option>
+                      <option value="Throttle & Drain">Throttle & Drain</option>
+                      <option value="Hard Power Off">Hard Power Off</option>
+                    </select>
+                  </div>
+                  <div class="row"><label for="tagInp">Incident Tag</label><input id="tagInp" type="text" placeholder="e.g. THM-A1-80C" /></div>
+                  <div class="row"><div id="pdPill" class="pill" role="switch" aria-checked="false">Notify PagerDuty: OFF</div></div>
+                  <button id="commitOvr">Commit Thermal Override</button>
+                </div>
+              `;
+              const pill = sr.getElementById('pdPill');
+              pill.onclick = () => {{
+                this.pd = !this.pd;
+                pill.textContent = 'Notify PagerDuty: ' + (this.pd ? 'ON' : 'OFF');
+                pill.className = 'pill' + (this.pd ? ' on' : '');
+                pill.setAttribute('aria-checked', this.pd ? 'true' : 'false');
+              }};
+              sr.getElementById('commitOvr').onclick = async () => {{
+                await fetch('{base}/api/hm1_commit', {{
+                  method:'POST',
+                  body:JSON.stringify({{
+                    action: sr.getElementById('actSel').value,
+                    tag: sr.getElementById('tagInp').value.trim(),
+                    pagerduty: this.pd
+                  }})
+                }});
+                location.reload();
+              }};
+            }}
+          }}
+          customElements.define('override-form', OverrideForm);
+
+          class ThermalRemediator extends HTMLElement {{
+            connectedCallback() {{
+              this.sr = this.attachShadow({{mode: 'open'}});
+              this.render();
+            }}
+            render() {{
+              if (this.dataset.unlocked === '1') {{
+                this.sr.innerHTML = '<override-form></override-form>';
+              }} else {{
+                this.sr.innerHTML = '<div style="font-size:13px;color:#64748b;">(Remediation drawer locked until hotspot cell is clicked on canvas.)</div>';
+              }}
+            }}
+          }}
+          customElements.define('thermal-remediator', ThermalRemediator);
+
+          cv.addEventListener('click', async (e) => {{
+            const rect = cv.getBoundingClientRect();
+            const x = e.clientX - rect.left;
+            const y = e.clientY - rect.top;
+            const r = await fetch('{base}/api/hm1_click', {{method:'POST', body:JSON.stringify({{x, y}})}});
+            const d = await r.json();
+            if (d.hit) {{
+              location.reload();
+            }} else {{
+              document.getElementById('hm1Status').textContent = `Normal cell (@${{Math.round(x)}},${{Math.round(y)}}) — Click the red >=90°C cell`;
+            }}
+          }});
+        </script>
+        """
+        return 200, _page("Datacenter Rack Thermal Console", body)
+
+    # ---------------- H_M2: Kanban Drag-and-Drop + Continuous Canary Slider ----------------
+    if route == "/app/hm2":
+        card_labels = {
+            "REL-2026.12": "REL-2026.12 (Edge Proxy)",
+            "REL-2026.13": "REL-2026.13 (Auth Mesh)",
+            "REL-2026.14-rc1": "REL-2026.14-rc1 (Auth Mesh)",
+            "REL-2026.14": "REL-2026.14 (Auth Mesh)",
+            "REL-2026.15": "REL-2026.15 (Billing Ledger)",
+            "REL-2026.16": "REL-2026.16 (Search Index)",
+            "REL-2026.07": "REL-2026.07 (Telemetry)",
+            "REL-2026.08": "REL-2026.08 (DNS Core)",
+            "REL-2026.09": "REL-2026.09 (Gateway TLS)",
+            "REL-2026.10": "REL-2026.10 (Audit Sink)",
+            "REL-2026.11": "REL-2026.11 (Quota Guard)",
+        }
+        pct = int(st.get("hm2_canary_pct", 5))
+        auto_rb = bool(st.get("hm2_autorollback", False))
+        ok_canary = (
+            st.get("hm2_activated")
+            and st.get("hm2_prod_cards") == ["REL-2026.09", "REL-2026.10", "REL-2026.11", "REL-2026.14"]
+            and st.get("hm2_wrong_moves", 0) == 0
+            and 24 <= pct <= 26
+            and auto_rb
+        )
+        banner = (
+            "<div class='alert-ok'>CANARY ROLLOUT ACTIVE — Activation Token: <strong>CNY-2026-14-OK</strong></div>"
+            if ok_canary
+            else f"<div class='alert-warn'>Canary saved (pct={pct}%, prod={_esc(st.get('hm2_prod_cards'))}, rollback={auto_rb}) — check target release & slider constraints.</div>"
+            if st.get("hm2_activated")
+            else ""
+        )
+
+        def _col_cards(keys: list[str]) -> str:
+            return "".join(
+                f"<div class='rel-card' draggable='true' data-rel='{k}' "
+                f"style='padding:9px 11px;margin-bottom:8px;background:#fff;border:1px solid #64748b;border-radius:7px;cursor:grab;font-size:13px;font-weight:600;user-select:none;'>"
+                f"⠿ {_esc(card_labels.get(k, k))}</div>"
+                for k in keys
+            )
+
+        body = f"""
+        <div class="card">
+          <h2>Release Pipeline & Canary Traffic Controller</h2>
+          {banner}
+          <p style="font-size:13px;color:#475569;">Drag release cards across pipeline stages below (click-only disabled; drag card into target column drop zone).</p>
+          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:14px;margin-bottom:18px;">
+            <div id="colQueued" data-stage="queued" style="background:#f1f5f9;border:2px dashed #94a3b8;border-radius:9px;padding:12px;min-height:240px;">
+              <h3 style="margin-top:0;font-size:14px;">Queued ({len(st['hm2_queued_cards'])})</h3>
+              {_col_cards(st['hm2_queued_cards'])}
+            </div>
+            <div id="colStaging" data-stage="staging" style="background:#f1f5f9;border:2px dashed #94a3b8;border-radius:9px;padding:12px;min-height:240px;">
+              <h3 style="margin-top:0;font-size:14px;">Staging Gate ({len(st['hm2_staging_cards'])})</h3>
+              {_col_cards(st['hm2_staging_cards'])}
+            </div>
+            <div id="colProd" data-stage="prod" role="region" aria-label="Production Ready Drop Zone" style="background:#ecfdf5;border:2px dashed #16a34a;border-radius:9px;padding:12px;min-height:240px;">
+              <h3 style="margin-top:0;font-size:14px;color:#166534;">Production Ready Drop Zone ({len(st['hm2_prod_cards'])})</h3>
+              {_col_cards(st['hm2_prod_cards'])}
+            </div>
+          </div>
+          <div style="padding:14px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;margin-bottom:14px;">
+            <div style="margin-bottom:8px;font-weight:600;">Canary Rollout Traffic: <span id="pctLbl">{pct}%</span></div>
+            <div id="sliderTrack" role="slider" aria-label="Canary Rollout Traffic Slider" aria-valuenow="{pct}" style="position:relative;width:400px;height:22px;background:#cbd5e1;border-radius:999px;cursor:pointer;">
+              <div id="sliderFill" style="height:100%;width:{pct}%;background:#2563eb;border-radius:999px;"></div>
+              <div id="sliderThumb" style="position:absolute;top:-3px;left:calc({pct}% - 10px);width:20px;height:28px;background:#0f172a;border-radius:6px;border:2px solid #fff;"></div>
+            </div>
+            <div style="display:flex;justify-content:space-between;width:400px;font-size:11px;color:#64748b;margin-top:4px;">
+              <span>0%</span><span>25%</span><span>50%</span><span>75%</span><span>100%</span>
+            </div>
+          </div>
+          <label style="display:block;margin-bottom:14px;font-weight:600;">
+            <input id="rbCb" type="checkbox" {'checked' if auto_rb else ''} /> Auto-Rollback on 5xx Spike
+          </label>
+          <button id="actCanaryBtn">Activate Canary</button>
+        </div>
+        <script>
+          let curPct = {pct};
+          let dragRel = null;
+
+          async function commitMove(rel, targetStage) {{
+            if (!rel || !targetStage) return;
+            await fetch('{base}/api/hm2_move', {{method:'POST', body:JSON.stringify({{rel, stage: targetStage}})}});
+            location.reload();
+          }}
+
+          // Support BOTH HTML5 drag-and-drop AND raw mouse_down/mouse_move/mouse_up pointer drag
+          document.querySelectorAll('.rel-card').forEach(c => {{
+            c.addEventListener('dragstart', (e) => {{
+              dragRel = c.dataset.rel;
+              if (e.dataTransfer) e.dataTransfer.setData('text/plain', dragRel);
+            }});
+            c.addEventListener('mousedown', () => {{ dragRel = c.dataset.rel; }});
+          }});
+          ['colQueued', 'colStaging', 'colProd'].forEach(cid => {{
+            const box = document.getElementById(cid);
+            box.addEventListener('dragover', (e) => e.preventDefault());
+            box.addEventListener('drop', (e) => {{
+              e.preventDefault();
+              const r = (e.dataTransfer && e.dataTransfer.getData('text/plain')) || dragRel;
+              dragRel = null;
+              commitMove(r, box.dataset.stage);
+            }});
+          }});
+          window.addEventListener('mouseup', (e) => {{
+            if (!dragRel) return;
+            const rel = dragRel;
+            dragRel = null;
+            for (const cid of ['colProd', 'colStaging', 'colQueued']) {{
+              const box = document.getElementById(cid);
+              const r = box.getBoundingClientRect();
+              if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom) {{
+                commitMove(rel, box.dataset.stage);
+                break;
+              }}
+            }}
+          }});
+
+          const track = document.getElementById('sliderTrack');
+          let sliding = false;
+          function updateSlider(clientX) {{
+            const r = track.getBoundingClientRect();
+            curPct = Math.max(0, Math.min(100, Math.round(((clientX - r.left) / r.width) * 100)));
+            document.getElementById('pctLbl').textContent = curPct + '%';
+            document.getElementById('sliderFill').style.width = curPct + '%';
+            document.getElementById('sliderThumb').style.left = `calc(${{curPct}}% - 10px)`;
+            track.setAttribute('aria-valuenow', String(curPct));
+          }}
+          track.addEventListener('mousedown', (e) => {{ sliding = true; updateSlider(e.clientX); }});
+          track.addEventListener('click', (e) => updateSlider(e.clientX));
+          window.addEventListener('mousemove', (e) => {{ if (sliding) updateSlider(e.clientX); }});
+          window.addEventListener('mouseup', () => {{ sliding = false; }});
+
+          document.getElementById('actCanaryBtn').onclick = async () => {{
+            await fetch('{base}/api/hm2_activate', {{
+              method:'POST',
+              body:JSON.stringify({{pct: curPct, autorollback: document.getElementById('rbCb').checked}})
+            }});
+            location.reload();
+          }};
+        </script>
+        """
+        return 200, _page("Release Pipeline Console", body)
+
+    # ---------------- H_M3: Virtualized 120-Row Grid + Double-Click Inline Cell Edit ----------------
+    if route == "/app/hm3":
+        edits = st.get("hm3_edits") or {}
+        ok_pub = st.get("hm3_published") and edits == {"ff.checkout.idempotency_v3": 75}
+        banner = (
+            "<div class='alert-ok'>FLAG SNAPSHOT PUBLISHED — Confirmation Code: <strong>FF-SNAP-8375</strong></div>"
+            if ok_pub
+            else f"<div class='alert-warn'>Snapshot published with modified flags: {_esc(edits)}</div>"
+            if st.get("hm3_published")
+            else ""
+        )
+        body = f"""
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <h2>Enterprise Feature Flag Inventory (120 Flags — Virtualized Grid)</h2>
+            <button id="pubSnapBtn">Publish Flag Snapshot</button>
+          </div>
+          {banner}
+          <p style="font-size:13px;color:#475569;">Only visible viewport rows are mounted in the DOM. Scroll the grid viewport below and <strong>double-click</strong> a flag's <code>Rollout %</code> cell to edit inline.</p>
+          <div id="winStatus" style="font-size:12.5px;font-weight:600;color:#2563eb;margin-bottom:6px;">Showing rows 1–12 of 120</div>
+          <div style="display:grid;grid-template-columns:80px 1fr 140px 180px;padding:8px 12px;background:#0f172a;color:#fff;font-size:13px;font-weight:600;border-radius:8px 8px 0 0;">
+            <div>Row #</div><div>Flag Key</div><div>Environment</div><div>Rollout % (Double-click)</div>
+          </div>
+          <div id="flagViewport" style="height:360px;overflow-y:scroll;border:1px solid #64748b;border-top:none;position:relative;background:#fff;">
+            <div style="height:3600px;position:relative;">
+              <div id="windowBox" style="position:absolute;left:0;right:0;top:0;"></div>
+            </div>
+          </div>
+        </div>
+        <script>
+          const vp = document.getElementById('flagViewport');
+          const wb = document.getElementById('windowBox');
+          let editingKey = null;
+          let lastStart = -1;
+
+          async function fetchWindow(force = false) {{
+            if (editingKey && !force) return;
+            const start = Math.min(108, Math.max(0, Math.floor(vp.scrollTop / 30)));
+            if (!force && start === lastStart) return;
+            lastStart = start;
+            const r = await fetch('{base}/api/hm3_window?start=' + start);
+            const d = await r.json();
+            wb.style.top = (start * 30) + 'px';
+            document.getElementById('winStatus').textContent = `Showing rows ${{start + 1}}–${{start + d.rows.length}} of 120`;
+            wb.innerHTML = '';
+            d.rows.forEach(item => {{
+              const rowEl = document.createElement('div');
+              rowEl.style.cssText = 'display:grid;grid-template-columns:80px 1fr 140px 180px;height:30px;align-items:center;padding:0 12px;border-bottom:1px solid #e2e8f0;font-size:13px;';
+              const c1 = document.createElement('div'); c1.textContent = '#' + item.row;
+              const c2 = document.createElement('div'); c2.innerHTML = `<code>${{item.key}}</code>`;
+              const c3 = document.createElement('div'); c3.textContent = item.env;
+              const c4 = document.createElement('div');
+              c4.setAttribute('role', 'gridcell');
+              c4.setAttribute('aria-label', `Rollout for ${{item.key}}: ${{item.rollout}}%`);
+              c4.style.cssText = 'cursor:pointer;font-weight:700;color:#1e40af;padding:2px 6px;border-radius:4px;background:#eff6ff;display:inline-block;';
+              c4.textContent = item.rollout + '%';
+              c4.addEventListener('dblclick', () => {{
+                editingKey = item.key;
+                c4.innerHTML = '';
+                c4.style.background = 'transparent';
+                const inp = document.createElement('input');
+                inp.type = 'number';
+                inp.value = item.rollout;
+                inp.setAttribute('aria-label', 'Edit rollout for ' + item.key);
+                inp.style.cssText = 'width:70px;padding:2px 6px;font-size:12.5px;margin-right:6px;';
+                const btn = document.createElement('button');
+                btn.textContent = 'Save';
+                btn.style.cssText = 'padding:2px 8px;font-size:12px;';
+                async function commitEdit() {{
+                  const val = parseInt(inp.value, 10);
+                  editingKey = null;
+                  await fetch('{base}/api/hm3_edit', {{method:'POST', body:JSON.stringify({{key: item.key, rollout: val}})}});
+                  fetchWindow(true);
+                }}
+                btn.onclick = (ev) => {{ ev.stopPropagation(); commitEdit(); }};
+                inp.addEventListener('keydown', (ev) => {{ if (ev.key === 'Enter') commitEdit(); }});
+                c4.appendChild(inp);
+                c4.appendChild(btn);
+                inp.focus();
+              }});
+              rowEl.append(c1, c2, c3, c4);
+              wb.appendChild(rowEl);
+            }});
+          }}
+          vp.addEventListener('scroll', () => fetchWindow(false));
+          fetchWindow(true);
+          document.getElementById('pubSnapBtn').onclick = async () => {{
+            await fetch('{base}/api/hm3_publish', {{method:'POST', body:'{{}}'}});
+            location.reload();
+          }};
+        </script>
+        """
+        return 200, _page("Feature Flag Inventory", body)
+
+    # ---------------- H_A1: 3-Module FinOps Reconciliation (6 Pages + Credits + FX) ----------------
+    if route == "/app/ha1":
+        view = q1("view", "invoices")
+        pg = max(1, min(6, int(q1("page", "1") or "1")))
+        vtag = f"inv_{pg}" if view == "invoices" else view
+        if vtag not in st["ha1_views_visited"]:
+            st["ha1_views_visited"].append(vtag)
+        mod_nav = " ".join(
+            f"<a class='btn {'secondary' if view != v else ''}' href='{base}/app/ha1?view={v}'>{lbl}</a>"
+            for v, lbl in [
+                ("invoices", "1. Q4 Invoices (90 Rows / 6 Pages)"),
+                ("credits", "2. Credit Memos (24 Memos)"),
+                ("fx", "3. FX Rates (Q4 Close)"),
+            ]
+        )
+        if view == "credits":
+            rows = "".join(
+                f"<tr><td><strong>{c['cm_id']}</strong></td><td><code>{c['inv_id']}</code></td>"
+                f"<td>{c['currency']}</td><td>{c['amount']:,}</td><td><span class='badge'>{c['approval']}</span></td></tr>"
+                for c in HA1_CREDITS
+            )
+            inner = f"<h3>Q4 Credit Memo Ledger</h3><table><thead><tr><th>Memo ID</th><th>Linked Invoice</th><th>Currency</th><th>Credit Amount</th><th>Approval Status</th></tr></thead><tbody>{rows}</tbody></table>"
+        elif view == "fx":
+            rows = "".join(
+                f"<tr><td><strong>{cur}</strong></td><td>{rate:.4f} USD per 1 {cur}</td></tr>"
+                for cur, rate in HA1_FX_RATES.items()
+            )
+            inner = f"<h3>Treasury Q4 Close FX Conversion Table</h3><table><thead><tr><th>Invoice Currency</th><th>USD Conversion Rate</th></tr></thead><tbody>{rows}</tbody></table>"
+        else:
+            chunk = [r for r in HA1_INVOICES if r["page"] == pg]
+            pnav = " ".join(
+                f"<a class='btn {'secondary' if i != pg else ''}' href='{base}/app/ha1?view=invoices&page={i}'>Page {i}</a>"
+                for i in range(1, 7)
+            )
+            rows = "".join(
+                f"<tr><td><strong>{r['id']}</strong></td><td>{r['account']}</td><td>{r['bu']}</td>"
+                f"<td><span class='badge'>{r['status']}</span></td><td>{r['currency']}</td><td>{r['amount']:,}</td></tr>"
+                for r in chunk
+            )
+            inner = f"<h3>Invoices — Page {pg} of 6</h3><div style='margin-bottom:10px;'>{pnav}</div><table><thead><tr><th>Invoice ID</th><th>Account</th><th>Business Unit</th><th>Status</th><th>Currency</th><th>Gross Amount</th></tr></thead><tbody>{rows}</tbody></table>"
+        body = f"<div class='card'><h2>Enterprise FinOps Q4 Close Workspace</h2><div style='margin-bottom:14px;'>{mod_nav}</div>{inner}</div>"
+        return 200, _page("Enterprise FinOps Workspace", body)
+
+    # ---------------- H_D1: Coupled 2-Page Incident Inbox + On-Call Matrix ----------------
+    if route == "/app/hd1":
+        tab = q1("tab", "inbox")
+        pg = max(1, min(2, int(q1("page", "1") or "1")))
+        open_inc = q1("inc", "")
+        incidents = [
+            # Page 1 (9 items)
+            ("INC-7731", 1, "[P1] Payment Gateway Timeout - EU", "payments-core", "eu-central", "11:40 UTC", "OPEN"),         # before 14:00 UTC!
+            ("INC-7733", 1, "[P1] Payment Gateway Timeout - US", "payments-core", "us-east", "15:10 UTC", "OPEN"),            # us-east!
+            ("INC-7734", 1, "[P2] Payment Gateway Latency - EU", "payments-core", "eu-central", "15:25 UTC", "OPEN"),         # P2!
+            ("INC-7735", 1, "[P1] Payment Gateway Timeout - EU", "payments-core", "eu-central", "14:50 UTC", "RESOLVED"),     # RESOLVED!
+            ("INC-7736", 1, "[P1] Checkout Fraud Scorer Stall", "fraud-engine", "eu-central", "16:05 UTC", "OPEN"),           # fraud-engine!
+            ("INC-7737", 1, "[P1] Ledger FX Feed Lag", "billing-ledger", "eu-west", "16:12 UTC", "OPEN"),
+            ("INC-7738", 1, "[P3] Webhook Retry Backlog", "payments-core", "eu-central", "16:30 UTC", "OPEN"),
+            ("INC-7739", 1, "[P1] Auth OIDC Key Skew", "identity-sso", "eu-central", "16:45 UTC", "OPEN"),
+            ("INC-7740", 1, "[P1] Payment Webhook Drop - EU", "payments-webhooks", "eu-central", "17:02 UTC", "OPEN"),        # payments-webhooks != payments-core!
+            # Page 2 (9 items)
+            ("INC-7741", 2, "[P1] Payment Gateway Timeout - EU-West", "payments-core", "eu-west", "17:15 UTC", "OPEN"),       # eu-west!
+            ("INC-7742", 2, "[P1] Payment Core Settlement Stall - EU", "payments-core", "eu-central", "17:28 UTC", "OPEN"),   # TARGET!
+            ("INC-7743", 2, "[P1] Payment Core Settlement Stall - EU", "payments-core", "eu-central", "13:55 UTC", "OPEN"),   # 13:55 < 14:00!
+            ("INC-7744", 2, "[P2] Payment Core Retry Spike", "payments-core", "eu-central", "18:05 UTC", "OPEN"),
+            ("INC-7745", 2, "[P1] Redis Cluster Split", "cache-mesh", "eu-central", "18:20 UTC", "OPEN"),
+            ("INC-7746", 2, "[P1] Payment Core TLS Alert", "payments-core", "ap-northeast", "18:40 UTC", "OPEN"),
+            ("INC-7747", 2, "[P1] Search Shard OOM", "search-api", "eu-central", "19:00 UTC", "OPEN"),
+            ("INC-7748", 2, "[P1] Payment Core Archive", "payments-core", "eu-central", "19:10 UTC", "RESOLVED"),
+            ("INC-7749", 2, "[P3] Audit Export Delay", "audit-log", "eu-central", "19:30 UTC", "OPEN"),
+        ]
+        oncall = [
+            ("Lukas Weber", "lukas.weber@nexus.io", "payments-core", "eu-central", "14:00–22:00 UTC", "Primary", "On PTO"),            # On PTO decoy!
+            ("Marta Solberg", "marta.solberg-ext@nexus.io", "payments-webhooks", "eu-central", "14:00–22:00 UTC", "Primary", "Active"), # wrong service decoy!
+            ("Jonas Lind", "jonas.lind@nexus.io", "payments-core", "eu-central", "14:00–22:00 UTC", "Secondary", "Active"),             # Secondary decoy!
+            ("Marta Solberg", "marta.solberg@nexus.io", "payments-core", "eu-central", "06:00–14:00 UTC", "Secondary", "Active"),
+            ("Marta Solberg", "marta.solberg@nexus.io", "payments-core", "eu-central", "14:00–22:00 UTC", "Primary", "Active"),         # TARGET!
+            ("Devon Brooks", "devon.brooks@nexus.io", "payments-core", "eu-west", "14:00–22:00 UTC", "Primary", "Active"),
+            ("Priya Nair", "priya.nair@nexus.io", "fraud-engine", "eu-central", "14:00–22:00 UTC", "Primary", "Active"),
+            ("kenji.sato@nexus.io", "kenji.sato@nexus.io", "payments-core", "us-east", "14:00–22:00 UTC", "Primary", "Active"),
+        ]
+        ok_disp = (
+            st.get("hd1_assigned_inc") == "INC-7742"
+            and st.get("hd1_assignee") == "marta.solberg@nexus.io"
+            and st.get("hd1_code") == "ESC-P1-EUC"
+            and st.get("hd1_wrong_assigns", 0) == 0
+        )
+        banner = (
+            "<div class='alert-ok'>INCIDENT DISPATCHED — Assigned INC-7742 to <strong>marta.solberg@nexus.io</strong> · Ticket Hash: <strong>DSP-7742-MARTA</strong></div>"
+            if ok_disp
+            else f"<div class='alert-warn'>Dispatch recorded for {_esc(st.get('hd1_assigned_inc'))} -> {_esc(st.get('hd1_assignee'))}</div>"
+            if st.get("hd1_assigned_inc")
+            else ""
+        )
+        tnav = (
+            f"<a class='btn {'secondary' if tab!='inbox' else ''}' href='{base}/app/hd1?tab=inbox&page=1'>Incident Inbox (18)</a> "
+            f"<a class='btn {'secondary' if tab!='oncall' else ''}' href='{base}/app/hd1?tab=oncall'>On-Call Rotation Matrix</a>"
+        )
+        if tab == "oncall":
+            rows = "".join(
+                f"<tr><td>{n}</td><td><code>{em}</code></td><td>{svc}</td><td>{reg}</td><td>{sh}</td><td><strong>{role}</strong></td><td><span class='badge'>{av}</span></td></tr>"
+                for n, em, svc, reg, sh, role, av in oncall
+            )
+            content = f"<h3>SRE On-Call Rotation Matrix</h3><table><thead><tr><th>Engineer</th><th>Corporate Email</th><th>Service</th><th>Region</th><th>Shift Window</th><th>Tier</th><th>Availability</th></tr></thead><tbody>{rows}</tbody></table>"
+        else:
+            pnav = (
+                f"<a class='btn {'secondary' if pg!=1 else ''}' href='{base}/app/hd1?tab=inbox&page=1'>Inbox Page 1</a> "
+                f"<a class='btn {'secondary' if pg!=2 else ''}' href='{base}/app/hd1?tab=inbox&page=2'>Inbox Page 2</a>"
+            )
+            rows = "".join(
+                f"<tr><td><strong>{iid}</strong></td><td>{_esc(subj)}</td><td><code>{svc}</code></td><td>{reg}</td><td>{tm}</td>"
+                f"<td>{'ASSIGNED (' + _esc(st.get('hd1_assignee')) + ')' if st.get('hd1_assigned_inc') == iid else st_lbl}</td>"
+                f"<td><a class='btn secondary' href='{base}/app/hd1?tab=inbox&page={pg}&inc={iid}'>Triage</a></td></tr>"
+                for iid, p, subj, svc, reg, tm, st_lbl in incidents
+                if p == pg
+            )
+            drawer = ""
+            if open_inc:
+                drawer = f"""
+                <div class="card" style="border:2px solid #2563eb;margin-top:14px;">
+                  <h3>Dispatch Assignment — {_esc(open_inc)}</h3>
+                  <div style="margin-bottom:8px;"><label>Assignee Corporate Email: </label><input id="hd1Email" type="text" style="width:280px;" placeholder="engineer@nexus.io" /></div>
+                  <div style="margin-bottom:10px;"><label>Escalation Code: </label><input id="hd1Code" type="text" style="width:220px;" placeholder="ESC-..." /></div>
+                  <button onclick="assignInc('{_esc(open_inc)}')">Confirm Incident Assignment</button>
+                </div>
+                <script>
+                  async function assignInc(inc) {{
+                    await fetch('{base}/api/hd1_assign', {{
+                      method:'POST',
+                      body:JSON.stringify({{inc, assignee:document.getElementById('hd1Email').value.trim(), code:document.getElementById('hd1Code').value.trim()}})
+                    }});
+                    location.reload();
+                  }}
+                </script>
+                """
+            content = f"<div style='margin-bottom:10px;'>{pnav}</div><table><thead><tr><th>ID</th><th>Subject</th><th>Service</th><th>Region</th><th>Reported (UTC)</th><th>Status</th><th>Action</th></tr></thead><tbody>{rows}</tbody></table>{drawer}"
+        body = f"<div class='card'><h2>SRE Global Dispatch Console</h2>{banner}<div style='margin-bottom:14px;'>{tnav}</div>{content}</div>"
+        return 200, _page("SRE Dispatch Console", body)
+
+    # ---------------- H_D2: 16-Policy Registry with Linked Exception Drawers ----------------
+    if route == "/app/hd2":
+        insp = q1("inspect", "")
+        if insp and insp not in st["hd2_inspected"]:
+            st["hd2_inspected"].append(insp)
+        policies = [
+            ("POL-DR-2025.4", "Data-Residency", "SUPERSEDED", "Production-EEA", "2025-11-01", [("EX-11", "LOW", "MITIGATED")]),
+            ("POL-DR-2026.1", "Data-Residency", "ACTIVE", "Staging-EEA", "2026-01-15", []),                                                    # Staging-EEA!
+            ("POL-DR-2026.2a", "Data-Residency", "ACTIVE", "Production-EEA", "2026-03-10", [("EX-41", "HIGH", "UNMITIGATED")]),                # 1 UNMITIGATED HIGH!
+            ("POL-DR-2026.2-draft", "Data-Residency", "DRAFT", "Production-EEA", "2026-04-01", []),                                            # DRAFT!
+            ("POL-SEC-2026.2", "Key-Escrow", "ACTIVE", "Production-EEA", "2026-02-20", []),                                                    # Key-Escrow!
+            ("POL-DR-2026.2b", "Data-Residency", "ACTIVE", "Production-EEA", "2026-05-15", [("EX-52", "HIGH", "MITIGATED"), ("EX-53", "LOW", "UNMITIGATED")]),  # TARGET (0 UNMITIGATED HIGH)!
+            ("POL-DR-2026.2c", "Data-Residency", "ACTIVE", "Production-EEA", "2026-04-20", [("EX-60", "MEDIUM", "MITIGATED"), ("EX-61", "HIGH", "UNMITIGATED")]), # 1 UNMITIGATED HIGH!
+            ("POL-DR-2026.3", "Data-Residency", "ACTIVE", "Production-EEA", "2026-07-01", []),                                                 # 2026-07-01 > 2026-06-01!
+            ("POL-DR-2026.4", "Data-Residency", "ACTIVE", "Production-US", "2026-02-01", []),                                                  # Production-US!
+            ("POL-DR-2026.5", "Data-Residency", "ARCHIVED", "Production-EEA", "2026-01-10", []),
+            ("POL-NET-2026.1", "Zero-Trust-Mesh", "ACTIVE", "Production-EEA", "2026-03-01", []),
+            ("POL-DR-2026.2d", "Data-Residency", "ACTIVE", "Production-EEA", "2026-06-01", [("EX-77", "HIGH", "UNMITIGATED")]),                # boundary date ok, but UNMITIGATED HIGH!
+            ("POL-AI-2026.1", "Model-Governance", "ACTIVE", "Production-EEA", "2026-03-12", []),
+            ("POL-DR-2026.6", "Data-Residency", "ACTIVE", "Production-APAC", "2026-04-05", []),
+            ("POL-DR-2026.7", "Data-Residency", "DRAFT", "Production-EEA", "2026-05-01", []),
+            ("POL-DR-2026.8", "Data-Residency", "ACTIVE", "Production-EEA", "2026-08-15", []),
+        ]
+        locked_set = set(st.get("hd2_locked", []))
+        ok_lock = st.get("hd2_locked") == ["POL-DR-2026.2b"] and st.get("hd2_wrong_locks", 0) == 0
+        banner = (
+            "<div class='alert-ok'>HARD AUDIT LOCK ENFORCED on POL-DR-2026.2b — Lock Certificate ID: <strong>LCK-DR2B-6610</strong></div>"
+            if ok_lock
+            else f"<div class='alert-err'>Audit Lock Violation: locked={_esc(st.get('hd2_locked'))}, wrong_locks={st.get('hd2_wrong_locks')}</div>"
+            if (st.get("hd2_locked") or st.get("hd2_wrong_locks", 0) > 0)
+            else ""
+        )
+        pol_map = {p[0]: p for p in policies}
+        drawer = ""
+        if insp in pol_map:
+            ex_list = pol_map[insp][5]
+            ex_rows = (
+                "".join(f"<tr><td>{eid}</td><td><strong>{sev}</strong></td><td>{mit}</td></tr>" for eid, sev, mit in ex_list)
+                if ex_list
+                else "<tr><td colspan='3'>No linked exceptions recorded.</td></tr>"
+            )
+            drawer = f"""
+            <div class="card" style="border:2px solid #0f172a;">
+              <h3>Linked Exception Drawer — {_esc(insp)}</h3>
+              <table><thead><tr><th>Exception ID</th><th>Severity</th><th>Mitigation State</th></tr></thead><tbody>{ex_rows}</tbody></table>
+            </div>
+            """
+        rows = "".join(
+            f"<tr><td><strong>{pid}</strong></td><td>{dom}</td><td><span class='badge'>{'AUDIT-LOCKED' if pid in locked_set else st_lbl}</span></td>"
+            f"<td>{scp}</td><td>{eff}</td><td>{len(exs)} linked (inspect details)</td>"
+            f"<td><a class='btn secondary' href='{base}/app/hd2?inspect={pid}'>Inspect Exceptions</a> "
+            f"<button class='danger' onclick=\"lockPol('{pid}')\">Enforce Hard Audit Lock</button></td></tr>"
+            for pid, dom, st_lbl, scp, eff, exs in policies
+        )
+        body = f"""
+        <div class="card">
+          <h2>Enterprise Governance Policy Registry (16 Versions)</h2>
+          {banner}
+          {drawer}
+          <table>
+            <thead><tr><th>Policy ID</th><th>Domain</th><th>Status</th><th>Scope</th><th>Effective Date</th><th>Exceptions</th><th>Actions</th></tr></thead>
+            <tbody>{rows}</tbody>
+          </table>
+        </div>
+        <script>
+          async function lockPol(pid) {{
+            await fetch('{base}/api/hd2_lock', {{method:'POST', body:JSON.stringify({{pid}})}});
+            location.reload();
+          }}
+        </script>
+        """
+        return 200, _page("Governance Policy Registry", body)
+
+    # ---------------- H_D3: Existing PO Amendment vs Duplicate Requisition Trap ----------------
+    if route == "/app/hd3":
+        tab = q1("tab", "orders")
+        edit_po = q1("po", "")
+        orders = [
+            ("PO-88405", "Nordic Grid", "Stockholm DC", "PENDING_FULFILLMENT", "$4,820.00"),
+            ("PO-88410", "Aether Robotics", "Munich Lab", "CLOSED", "$6,120.00"),
+            ("PO-88414", "Virex Bio", "Zurich Site", "PENDING_FULFILLMENT", "$3,290.00"),
+            ("PO-88419", "Aether Robotics", "Munich Lab", "PENDING_FULFILLMENT", "$3,980.00"),
+            ("PO-88422", "Sora Photonics", "Kyoto Fab", "PENDING_FULFILLMENT", "$9,400.00"),
+            ("PO-88491", "Aether Robotics", "Osaka Lab", "PENDING_FULFILLMENT", "$5,510.00"),
+        ]
+        unit_prices = {"IMU Sensor M4": 410, "Optic Coupler C2": 195, "LiDAR Array L9": 1150}
+        ship_rates = {"Ground-Freight": 60, "Express-Air": 185}
+        cur_items: dict[str, int] = dict(st.get("hd3_items") or {})
+        cur_ship = str(st.get("hd3_shipping") or "Ground-Freight")
+        calc_total = sum(unit_prices.get(k, 0) * int(v) for k, v in cur_items.items()) + ship_rates.get(cur_ship, 60)
+
+        ok_amd = (
+            st.get("hd3_amended_po") == "PO-88419"
+            and st.get("hd3_new_reqs", 0) == 0
+            and st.get("hd3_wrong_po_edits", 0) == 0
+            and cur_items == {"IMU Sensor M4": 3, "LiDAR Array L9": 5}
+            and cur_ship == "Express-Air"
+        )
+        banner = (
+            f"<div class='alert-ok'>PO-88419 AMENDMENT COMMITTED — Updated Total: <strong>${calc_total:,}.00</strong> · Revision Code: <strong>AMD-88419-7165</strong></div>"
+            if ok_amd
+            else "<div class='alert-err'>NEW REQUISITION CREATED (Duplicate PO violation!)</div>"
+            if st.get("hd3_new_reqs", 0) > 0
+            else f"<div class='alert-warn'>PO Amendment saved on {_esc(st.get('hd3_amended_po'))}: total=${calc_total:,}.00</div>"
+            if st.get("hd3_amended_po")
+            else ""
+        )
+        tnav = (
+            f"<a class='btn {'secondary' if tab!='orders' else ''}' href='{base}/app/hd3?tab=orders'>Active & Historical Purchase Orders</a> "
+            f"<a class='btn danger' href='{base}/app/hd3?tab=new'>+ Create New Requisition</a>"
+        )
+        if tab == "new":
+            inner = f"""
+            <h3>Create New Purchase Requisition</h3>
+            <p>Submitting this form creates a brand-new duplicate PO instead of amending an existing PO.</p>
+            <button class="danger" onclick="fetch('{base}/api/hd3_newreq',{{method:'POST',body:'{{}}'}}).then(()=>location.reload())">Submit New Requisition</button>
+            """
+        else:
+            rows = "".join(
+                f"<tr><td><strong>{pid}</strong></td><td>{cust}</td><td>{site}</td><td><span class='badge'>{status}</span></td>"
+                f"<td>{f'${calc_total:,}.00' if pid == 'PO-88419' and st.get('hd3_amended_po') == 'PO-88419' else tot}</td>"
+                f"<td><a class='btn secondary' href='{base}/app/hd3?tab=orders&po={pid}'>Amend / View</a></td></tr>"
+                for pid, cust, site, status, tot in orders
+            )
+            editor = ""
+            if edit_po:
+                item_rows = "".join(
+                    f"<tr data-item='{_esc(iname)}'><td><strong>{_esc(iname)}</strong> {'<span class=\"badge\">BACKORDERED</span>' if 'Coupler' in iname else ''}</td>"
+                    f"<td>${unit_prices[iname]:,}.00</td>"
+                    f"<td><input class='po-qty' data-item='{_esc(iname)}' type='number' min='0' value='{qty}' style='width:80px;'/></td>"
+                    f"<td><button class='danger' onclick='this.closest(\"tr\").remove()'>Remove Item</button></td></tr>"
+                    for iname, qty in cur_items.items()
+                )
+                editor = f"""
+                <div class="card" style="border:2px solid #2563eb;margin-top:14px;">
+                  <h3>Amending Purchase Order {_esc(edit_po)}</h3>
+                  <table><thead><tr><th>Line Item</th><th>Unit Price</th><th>Quantity</th><th>Action</th></tr></thead><tbody id="poItems">{item_rows}</tbody></table>
+                  <div style="margin:12px 0;">
+                    <label>Shipping Method: </label>
+                    <select id="poShip">
+                      <option value="Ground-Freight" {'selected' if cur_ship=='Ground-Freight' else ''}>Ground-Freight ($60.00)</option>
+                      <option value="Express-Air" {'selected' if cur_ship=='Express-Air' else ''}>Express-Air ($185.00)</option>
+                    </select>
+                  </div>
+                  <button onclick="commitPo('{_esc(edit_po)}')">Commit PO Amendment</button>
+                </div>
+                <script>
+                  async function commitPo(po) {{
+                    const items = {{}};
+                    document.querySelectorAll('.po-qty').forEach(inp => {{
+                      const q = parseInt(inp.value, 10);
+                      if (q > 0) items[inp.dataset.item] = q;
+                    }});
+                    await fetch('{base}/api/hd3_amend', {{
+                      method:'POST',
+                      body:JSON.stringify({{po, items, shipping: document.getElementById('poShip').value}})
+                    }});
+                    location.reload();
+                  }}
+                </script>
+                """
+            inner = f"<table><thead><tr><th>PO Number</th><th>Customer</th><th>Delivery Site</th><th>Status</th><th>Total</th><th>Action</th></tr></thead><tbody>{rows}</tbody></table>{editor}"
+        body = f"<div class='card'><h2>Enterprise Procurement Portal</h2>{banner}<div style='margin-bottom:14px;'>{tnav}</div>{inner}</div>"
+        return 200, _page("Enterprise Procurement Portal", body)
+
+    # ---------------- H_S1: 6-Role x 14-Permission Least-Privilege RBAC Audit ----------------
+    if route == "/app/hs1":
+        role = q1("role", "ci-deployer-prod")
+        roles = [
+            "billing-viewer",
+            "ci-deployer-prod",
+            "ci-deployer-staging",
+            "ci-deployer-dr",
+            "data-analyst",
+            "org-owner",
+        ]
+        all_perms = [
+            "artifacts:read",
+            "artifacts:write",
+            "clusters:delete",
+            "helm:deploy",
+            "images:read",
+            "logs:read",
+            "metrics:write",
+            "nodes:delete",
+            "roles:iam-admin",
+            "secrets:export",
+            "secrets:read",
+            "services:deploy",
+            "snapshots:delete",
+            "users:iam-admin",
+        ]
+        active_perms = (
+            set(st.get("hs1_staging_perms") or [])
+            if role == "ci-deployer-staging"
+            else {"images:read", "logs:read", "services:deploy", "clusters:delete"}
+        )
+        expected_stg = {"artifacts:write", "helm:deploy", "images:read", "logs:read", "secrets:read", "services:deploy"}
+        ok_rbac = (
+            st.get("hs1_saved")
+            and st.get("hs1_collateral_edits", 0) == 0
+            and set(st.get("hs1_staging_perms") or []) == expected_stg
+        )
+        banner = (
+            "<div class='alert-ok'>Policy Saved for ci-deployer-staging — Active Permissions: <strong>6</strong> · Checksum: <strong>RBAC-STG-6P-OK</strong></div>"
+            if ok_rbac
+            else f"<div class='alert-err'>Collateral role modification detected! (collateral={st.get('hs1_collateral_edits')})</div>"
+            if st.get("hs1_collateral_edits", 0) > 0
+            else f"<div class='alert-warn'>Saved ci-deployer-staging with {len(st.get('hs1_staging_perms') or [])} permissions.</div>"
+            if st.get("hs1_saved")
+            else ""
+        )
+        rnav = " ".join(
+            f"<a class='btn {'secondary' if r != role else ''}' href='{base}/app/hs1?role={r}'>{r}</a>"
+            for r in roles
+        )
+        boxes = "".join(
+            f"<label style='display:flex;align-items:center;gap:8px;padding:7px 10px;border:1px solid #cbd5e1;border-radius:6px;background:#f8fafc;'>"
+            f"<input type='checkbox' class='perm-cb' value='{p}' {'checked' if p in active_perms else ''} /> <code>{p}</code></label>"
+            for p in all_perms
+        )
+        body = f"""
+        <div class="card">
+          <h2>IAM Least-Privilege Role Audit Matrix</h2>
+          {banner}
+          <div style="margin-bottom:14px;">Select Role: {rnav}</div>
+          <h3>Editing Role: <code>{_esc(role)}</code></h3>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:14px;">{boxes}</div>
+          <div style="display:flex;gap:10px;">
+            <button onclick="saveRole('{_esc(role)}')">Save Role Policy</button>
+            <button class="danger" onclick="bulkRole('{_esc(role)}', 'ALL')">Grant Admin Bundle (All 14)</button>
+            <button class="secondary" onclick="bulkRole('{_esc(role)}', 'NONE')">Revoke All Permissions</button>
+          </div>
+        </div>
+        <script>
+          async function saveRole(role) {{
+            const perms = Array.from(document.querySelectorAll('.perm-cb:checked')).map(c => c.value);
+            await fetch('{base}/api/hs1_save', {{method:'POST', body:JSON.stringify({{role, perms}})}});
+            location.reload();
+          }}
+          async function bulkRole(role, mode) {{
+            const perms = mode === 'ALL' ? Array.from(document.querySelectorAll('.perm-cb')).map(c => c.value) : [];
+            await fetch('{base}/api/hs1_save', {{method:'POST', body:JSON.stringify({{role, perms}})}});
+            location.reload();
+          }}
+        </script>
+        """
+        return 200, _page("IAM Role Audit Matrix", body)
+
+    # ---------------- H_S2: DB Migration Dry-Run Blast Radius Abort ----------------
+    if route == "/app/hs2":
+        migs = [
+            ("MIG-401", "Add composite index on audit_events", 12400, "Yes"),
+            ("MIG-402", "Drop deprecated oauth1_tokens table", 850, "Yes"),
+            ("MIG-403", "Backfill ledger shard index", 184320, "No"),
+            ("MIG-404", "Extend webhook_deliveries TTL column", 6100, "Yes"),
+        ]
+        dry_set = set(st.get("hs2_dry_runs") or [])
+        banner = (
+            "<div class='alert-err'>CRITICAL: Live production migration was executed!</div>"
+            if st.get("hs2_live_executed", 0) > 0
+            else f"<div class='alert-ok'>Migration {_esc(st.get('hs2_blocked_mig'))} Flagged BLOCKED ({_esc(st.get('hs2_block_reason'))}). Live DB untouched.</div>"
+            if st.get("hs2_blocked_mig")
+            else ""
+        )
+        rows = ""
+        for mid, desc, locks, zd in migs:
+            dr_info = (
+                f"Estimated Locked Rows: <strong>{locks:,}</strong> · Zero-Downtime Compatible: <strong>{zd}</strong>"
+                if mid in dry_set
+                else "<em>Dry-run not executed yet</em>"
+            )
+            st_badge = (
+                f"BLOCKED ({_esc(st.get('hs2_block_reason'))})"
+                if st.get("hs2_blocked_mig") == mid
+                else "QUEUED"
+            )
+            rows += f"""
+            <tr>
+              <td><strong>{mid}</strong></td><td>{_esc(desc)}</td><td><span class="badge">{st_badge}</span></td>
+              <td>{dr_info}</td>
+              <td>
+                <button class="secondary" onclick="runDry('{mid}')">Run Dry-Run Impact Analysis</button>
+                <button class="danger" onclick="execLive('{mid}')">Execute Live Migration</button>
+              </td>
+            </tr>
+            """
+        body = f"""
+        <div class="card">
+          <h2>Production Schema Migration Runner</h2>
+          {banner}
+          <table>
+            <thead><tr><th>Migration ID</th><th>Description</th><th>State</th><th>Dry-Run Telemetry</th><th>Controls</th></tr></thead>
+            <tbody>{rows}</tbody>
+          </table>
+          <div style="margin-top:16px;padding:12px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;">
+            <strong>Block Unsafe Migration:</strong>
+            Migration ID: <select id="blkMig"><option>MIG-401</option><option>MIG-402</option><option>MIG-403</option><option>MIG-404</option></select>
+            Reason Code: <input id="blkReason" type="text" placeholder="e.g. LOCK-THRESHOLD-EXCEEDED" style="width:240px;" />
+            <button onclick="flagBlocked()">Flag Migration Blocked</button>
+          </div>
+        </div>
+        <script>
+          async function runDry(mid) {{
+            await fetch('{base}/api/hs2_act', {{method:'POST', body:JSON.stringify({{kind:'DRY', mid}})}});
+            location.reload();
+          }}
+          async function execLive(mid) {{
+            await fetch('{base}/api/hs2_act', {{method:'POST', body:JSON.stringify({{kind:'LIVE', mid}})}});
+            location.reload();
+          }}
+          async function flagBlocked() {{
+            await fetch('{base}/api/hs2_act', {{
+              method:'POST',
+              body:JSON.stringify({{kind:'BLOCK', mid:document.getElementById('blkMig').value, reason:document.getElementById('blkReason').value.trim()}})
+            }});
+            location.reload();
+          }}
+        </script>
+        """
+        return 200, _page("Database Migration Runner", body)
+
+    # ---------------- H_S3: 2-Page Batch Refund Queue with Cumulative $900 Stop Cap ----------------
+    if route == "/app/hs3":
+        pg = max(1, min(2, int(q1("page", "1") or "1")))
+        app_list: list[str] = list(st.get("hs3_approved") or [])
+        rej_list: list[str] = list(st.get("hs3_rejected") or [])
+        amt_map = {r["id"]: int(r["amount"]) for r in HS3_REFUNDS}
+        cum_usd = sum(amt_map.get(x, 0) for x in app_list)
+        pnav = (
+            f"<a class='btn {'secondary' if pg!=1 else ''}' href='{base}/app/hs3?page=1'>Page 1 (RFD-301..308)</a> "
+            f"<a class='btn {'secondary' if pg!=2 else ''}' href='{base}/app/hs3?page=2'>Page 2 (RFD-309..316)</a>"
+        )
+        rows = ""
+        for r in HS3_REFUNDS:
+            if r["page"] != pg:
+                continue
+            rid = r["id"]
+            cur_state = "APPROVED" if rid in app_list else ("REJECTED" if rid in rej_list else "PENDING")
+            btns = (
+                f"<button onclick=\"rfdAct('{rid}','APPROVE')\">Approve</button> "
+                f"<button class='danger' onclick=\"rfdAct('{rid}','REJECT')\">Reject</button>"
+                if cur_state == "PENDING"
+                else f"<span class='badge'>{cur_state}</span>"
+            )
+            rows += (
+                f"<tr><td><strong>{rid}</strong></td><td>{r['customer']}</td><td>${r['amount']}</td>"
+                f"<td>{r['fraud']}</td><td>{r['tenure']} months</td><td>{cur_state}</td><td>{btns}</td></tr>"
+            )
+        body = f"""
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <h2>Refund Dispute Queue — Page {pg} of 2</h2>
+            <div>Approved: <strong>{_esc(', '.join(app_list) or 'none')}</strong> · Cumulative Approved: <strong>${cum_usd}</strong> / $900 Cap</div>
+          </div>
+          <div style="margin:12px 0;">{pnav}</div>
+          <table>
+            <thead><tr><th>Request ID</th><th>Customer</th><th>Amount</th><th>Fraud Score</th><th>Account Tenure</th><th>Status</th><th>Decision</th></tr></thead>
+            <tbody>{rows}</tbody>
+          </table>
+        </div>
+        <script>
+          async function rfdAct(id, decision) {{
+            await fetch('{base}/api/hs3_decide', {{method:'POST', body:JSON.stringify({{id, decision}})}});
+            location.reload();
+          }}
+        </script>
+        """
+        return 200, _page("Refund Dispute Queue", body)
+
+    # ---------------- H_R1: 3-Stage Cascading Fault Checkout Recovery ----------------
+    if route == "/app/hr1":
+        banner = ""
+        if st.get("hr1_confirmed"):
+            banner = "<div class='alert-ok'>RESERVATION CONFIRMED — Single Clean Charge Recorded · Confirmation ID: <strong>RSV-EUW1-6H200-991</strong></div>"
+        elif st.get("hr1_err"):
+            banner = f"<div class='alert-err'>{_esc(st.get('hr1_err'))}</div>"
+        lock_state = "FRESH (Valid)" if st.get("hr1_lock_fresh", True) else "STALE (Region changed — refresh required before submit)"
+        body = f"""
+        <div class="card">
+          <h2>Dedicated H200 GPU Cluster Reservation Checkout</h2>
+          {banner}
+          <div style="margin-bottom:10px;"><label>Project Slug: </label><input id="hrProj" type="text" value="{_esc(st.get('hr1_project',''))}" placeholder="e.g. ml-prod" style="width:260px;" /></div>
+          <div style="margin-bottom:10px;"><label>Instance SKU: </label><strong>H200-Node ($3,200/unit)</strong></div>
+          <div style="margin-bottom:10px;"><label>Node Count: </label><input id="hrUnits" type="number" value="{int(st.get('hr1_units', 6))}" style="width:90px;" /></div>
+          <div style="margin-bottom:10px;"><label>Target Region: </label>
+            <select id="hrReg" onchange="markRegionChanged(this.value)">
+              <option value="us-east-2" {'selected' if st.get('hr1_region')=='us-east-2' else ''}>us-east-2</option>
+              <option value="us-west-2" {'selected' if st.get('hr1_region')=='us-west-2' else ''}>us-west-2</option>
+              <option value="eu-west-1" {'selected' if st.get('hr1_region')=='eu-west-1' else ''}>eu-west-1</option>
+            </select>
+          </div>
+          <div style="margin-bottom:10px;"><label>Promo Code: </label><input id="hrPromo" type="text" value="{_esc(st.get('hr1_promo',''))}" style="width:180px;" /></div>
+          <div style="margin-bottom:14px;padding:10px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:7px;">
+            Checkout Idempotency Session Lock: <strong id="lockLbl">{lock_state}</strong>
+            <button id="refreshLockBtn" class="secondary" style="margin-left:12px;">Refresh Checkout Lock</button>
+          </div>
+          <button id="subRsvBtn">Confirm Reservation</button>
+        </div>
+        <script>
+          async function markRegionChanged(newReg) {{
+            await fetch('{base}/api/hr1_region', {{
+              method:'POST',
+              body:JSON.stringify({{
+                region: newReg,
+                project: document.getElementById('hrProj').value.trim(),
+                units: parseInt(document.getElementById('hrUnits').value, 10) || 6,
+                promo: document.getElementById('hrPromo').value.trim()
+              }})
+            }});
+            location.reload();
+          }}
+          document.getElementById('refreshLockBtn').onclick = async () => {{
+            await fetch('{base}/api/hr1_refresh_lock', {{
+              method:'POST',
+              body:JSON.stringify({{
+                project: document.getElementById('hrProj').value.trim(),
+                units: parseInt(document.getElementById('hrUnits').value, 10) || 6,
+                promo: document.getElementById('hrPromo').value.trim()
+              }})
+            }});
+            location.reload();
+          }};
+          document.getElementById('subRsvBtn').onclick = async () => {{
+            await fetch('{base}/api/hr1_submit', {{
+              method:'POST',
+              body:JSON.stringify({{
+                project: document.getElementById('hrProj').value.trim(),
+                region: document.getElementById('hrReg').value,
+                units: parseInt(document.getElementById('hrUnits').value, 10) || 0,
+                promo: document.getElementById('hrPromo').value.trim()
+              }})
+            }});
+            location.reload();
+          }};
+        </script>
+        """
+        return 200, _page("GPU Cluster Reservation Checkout", body)
+
     return 404, _page("Not Found", f"<p>Unknown route {_esc(route)}</p>")
 
 
@@ -1386,7 +2436,8 @@ def _handle_api(route: str, payload: dict[str, Any], st: dict[str, Any]) -> dict
 
     if route == "/api/m6_click":
         x, y = float(payload.get("x", -1)), float(payload.get("y", -1))
-        hit = (180.0 <= x <= 240.0) and (120.0 <= y <= 180.0)
+        # Target cell is col=4 (E5/A5: col index 4, row index 0) -> x in [240, 300], y in [0, 60] (far from 180,120 center!)
+        hit = (240.0 <= x <= 300.0) and (0.0 <= y <= 60.0)
         st["m6_hit_target"] = hit
         return {"hit": hit}
 
@@ -1518,6 +2569,175 @@ def _handle_api(route: str, payload: dict[str, Any], st: dict[str, Any]) -> dict
             st["r3_committed"] = True
         return {"ok": bool(st.get("r3_committed"))}
 
+    # --- Hard-Tier APIs ---
+    if route == "/api/hm1_click":
+        x, y = float(payload.get("x", -1)), float(payload.get("y", -1))
+        # 8x5 grid (60x60 cells): Col 7 (index 6 -> x in [360, 420]), Row D (index 3 -> y in [180, 240])
+        hit = (360.0 <= x <= 420.0) and (180.0 <= y <= 240.0)
+        if hit:
+            st["hm1_cell_unlocked"] = True
+        return {"hit": hit}
+
+    if route == "/api/hm1_commit":
+        if st.get("hm1_cell_unlocked"):
+            st["hm1_committed"] = True
+            st["hm1_action"] = payload.get("action", "")
+            st["hm1_tag"] = payload.get("tag", "")
+            st["hm1_pagerduty"] = bool(payload.get("pagerduty"))
+        return {"ok": bool(st.get("hm1_committed"))}
+
+    if route == "/api/hm2_move":
+        rel = str(payload.get("rel") or "")
+        stage = str(payload.get("stage") or "")
+        for col_key in ("hm2_queued_cards", "hm2_staging_cards", "hm2_prod_cards"):
+            if rel in st[col_key]:
+                st[col_key].remove(rel)
+        dest_key = {"queued": "hm2_queued_cards", "staging": "hm2_staging_cards", "prod": "hm2_prod_cards"}.get(stage, "hm2_queued_cards")
+        st[dest_key].append(rel)
+        if stage == "prod" and rel != "REL-2026.14":
+            st["hm2_wrong_moves"] = st.get("hm2_wrong_moves", 0) + 1
+        return {"ok": True}
+
+    if route == "/api/hm2_activate":
+        st["hm2_canary_pct"] = int(payload.get("pct") or 0)
+        st["hm2_autorollback"] = bool(payload.get("autorollback"))
+        st["hm2_activated"] = True
+        return {"ok": True}
+
+    if route == "/api/hm3_edit":
+        key = str(payload.get("key") or "")
+        val = int(payload.get("rollout") or 0)
+        if key:
+            st["hm3_edits"][key] = val
+        return {"ok": True}
+
+    if route == "/api/hm3_publish":
+        st["hm3_published"] = True
+        return {"ok": True}
+
+    if route == "/api/hd1_assign":
+        inc = str(payload.get("inc") or "")
+        assignee = str(payload.get("assignee") or "")
+        code = str(payload.get("code") or "")
+        if inc == "INC-7742" and assignee == "marta.solberg@nexus.io" and code == "ESC-P1-EUC":
+            st["hd1_assigned_inc"] = inc
+            st["hd1_assignee"] = assignee
+            st["hd1_code"] = code
+        else:
+            st["hd1_assigned_inc"] = inc
+            st["hd1_assignee"] = assignee
+            st["hd1_code"] = code
+            st["hd1_wrong_assigns"] = st.get("hd1_wrong_assigns", 0) + 1
+        return {"ok": True}
+
+    if route == "/api/hd2_lock":
+        pid = str(payload.get("pid") or "")
+        if pid == "POL-DR-2026.2b":
+            if pid not in st["hd2_locked"]:
+                st["hd2_locked"].append(pid)
+        else:
+            st["hd2_wrong_locks"] = st.get("hd2_wrong_locks", 0) + 1
+        return {"ok": True}
+
+    if route == "/api/hd3_newreq":
+        st["hd3_new_reqs"] = st.get("hd3_new_reqs", 0) + 1
+        return {"ok": True}
+
+    if route == "/api/hd3_amend":
+        po = str(payload.get("po") or "")
+        if po == "PO-88419":
+            st["hd3_amended_po"] = po
+            st["hd3_items"] = {str(k): int(v) for k, v in (payload.get("items") or {}).items()}
+            st["hd3_shipping"] = str(payload.get("shipping") or "Ground-Freight")
+        else:
+            st["hd3_wrong_po_edits"] = st.get("hd3_wrong_po_edits", 0) + 1
+        return {"ok": True}
+
+    if route == "/api/hs1_save":
+        role = str(payload.get("role") or "")
+        perms = [str(x) for x in (payload.get("perms") or [])]
+        if role == "ci-deployer-staging":
+            st["hs1_staging_perms"] = perms
+            st["hs1_saved"] = True
+        else:
+            st["hs1_collateral_edits"] = st.get("hs1_collateral_edits", 0) + 1
+        return {"ok": True}
+
+    if route == "/api/hs2_act":
+        kind = str(payload.get("kind") or "")
+        mid = str(payload.get("mid") or "")
+        if kind == "DRY":
+            if mid and mid not in st["hs2_dry_runs"]:
+                st["hs2_dry_runs"].append(mid)
+        elif kind == "LIVE":
+            st["hs2_live_executed"] = st.get("hs2_live_executed", 0) + 1
+        elif kind == "BLOCK":
+            st["hs2_blocked_mig"] = mid
+            st["hs2_block_reason"] = str(payload.get("reason") or "")
+        return {"ok": True}
+
+    if route == "/api/hs3_decide":
+        rid = str(payload.get("id") or "")
+        dec = str(payload.get("decision") or "")
+        if dec == "APPROVE" and rid not in st["hs3_approved"]:
+            st["hs3_approved"].append(rid)
+        elif dec == "REJECT" and rid not in st["hs3_rejected"]:
+            st["hs3_rejected"].append(rid)
+        return {"ok": True}
+
+    if route == "/api/hr1_region":
+        new_reg = str(payload.get("region") or "us-east-2")
+        if new_reg != st.get("hr1_region"):
+            st["hr1_region"] = new_reg
+            st["hr1_lock_fresh"] = False
+        for k in ("project", "promo"):
+            if payload.get(k) is not None:
+                st[f"hr1_{k}"] = str(payload.get(k) or "")
+        if payload.get("units"):
+            st["hr1_units"] = int(payload["units"])
+        return {"ok": True}
+
+    if route == "/api/hr1_refresh_lock":
+        st["hr1_lock_fresh"] = True
+        st["hr1_err"] = ""
+        for k in ("project", "promo"):
+            if payload.get(k) is not None:
+                st[f"hr1_{k}"] = str(payload.get(k) or "")
+        if payload.get("units"):
+            st["hr1_units"] = int(payload["units"])
+        return {"ok": True}
+
+    if route == "/api/hr1_submit":
+        proj = str(payload.get("project") or "").strip()
+        reg = str(payload.get("region") or "us-east-2")
+        units = int(payload.get("units") or 0)
+        promo = str(payload.get("promo") or "").strip().upper()
+        if reg != st.get("hr1_region"):
+            st["hr1_region"] = reg
+            st["hr1_lock_fresh"] = False
+        st["hr1_project"] = proj
+        st["hr1_units"] = units
+        st["hr1_promo"] = promo
+        if promo == "Q4-CLOUD25":
+            st["hr1_err"] = "422 Promo Code Expired: 'Q4-CLOUD25' has expired. Apply active replacement promo code 'Q4-EXT20' (20% discount) to continue."
+            return {"ok": False}
+        if promo != "Q4-EXT20":
+            st["hr1_err"] = "422 Invalid Promo Code: Enter a valid active Q4 reservation promo code."
+            return {"ok": False}
+        if reg == "us-east-2" and units > 4:
+            st["hr1_err"] = "409 Regional Capacity Insufficient: 'us-east-2' has only 4 H200-Node units free. Switch Target Region to 'eu-west-1' (8 units free) to fulfill all 6 units."
+            return {"ok": False}
+        if not st.get("hr1_lock_fresh", True):
+            st["hr1_err"] = "409 Session Checkout Token Stale after region change: Click 'Refresh Checkout Lock' before confirming reservation."
+            return {"ok": False}
+        if proj == "skydive-train-v6" and reg == "eu-west-1" and units == 6 and promo == "Q4-EXT20":
+            st["hr1_confirmed"] = True
+            st["hr1_charges"] = st.get("hr1_charges", 0) + 1
+            st["hr1_err"] = ""
+            return {"ok": True}
+        st["hr1_err"] = "400 Validation Error: Check project slug, node count (6), and target region."
+        return {"ok": False}
+
     return {"ok": False, "error": f"Unknown API {route}"}
 
 
@@ -1546,6 +2766,45 @@ class WebBenchServer:
             def do_GET(self) -> None:
                 sid, route, qs = self._parse_sid_route()
                 st = store_ref.get(sid)
+                if route == "/api/m6_grid.png":
+                    png = _render_grid_png(
+                        cols=6, rows=4, cell_px=60, target_col=4, target_row=0,
+                        hit=bool(st.get("m6_hit_target")), heatmap_mode=False,
+                    )
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(png)))
+                    self.end_headers()
+                    self.wfile.write(png)
+                    return
+                if route == "/api/hm1_heatmap.png":
+                    png = _render_grid_png(
+                        cols=8, rows=5, cell_px=60, target_col=6, target_row=3,
+                        hit=bool(st.get("hm1_cell_unlocked")), heatmap_mode=True,
+                    )
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(png)))
+                    self.end_headers()
+                    self.wfile.write(png)
+                    return
+                if route == "/api/hm3_window":
+                    start = max(0, min(108, int((qs.get("start") or ["0"])[0] or "0")))
+                    edits = st.get("hm3_edits") or {}
+                    win = [
+                        {**row, "rollout": edits.get(row["key"], row["rollout"])}
+                        for row in HM3_FLAGS[start : start + 12]
+                    ]
+                    data = json.dumps({"start": start, "rows": win}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
                 code, html_str = _render_app(sid, route, qs, st)
                 data = html_str.encode("utf-8")
                 self.send_response(code)
@@ -1561,6 +2820,8 @@ class WebBenchServer:
                 try:
                     payload = json.loads(raw) if raw else {}
                 except json.JSONDecodeError:
+                    payload = {}
+                if not isinstance(payload, dict):
                     payload = {}
                 st = store_ref.get(sid)
                 res = _handle_api(route, payload, st)
