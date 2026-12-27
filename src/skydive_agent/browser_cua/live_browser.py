@@ -25,6 +25,7 @@ from typing import Any
 from PIL import Image
 
 from .agent import BrowserCUAConfig, MiniSkydiveBrowserCUAAgent
+from .safe_calc import safe_eval_calc
 
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -39,11 +40,17 @@ _DOM_EXTRACT_JS = r"""
   const vw = window.innerWidth || 1280;
   const vh = window.innerHeight || 720;
 
-  // Clear previous bids cleanly
-  const prevTagged = document.querySelectorAll('[data-skydive-bid]');
-  for (const el of prevTagged) {
-    el.removeAttribute('data-skydive-bid');
+  // Clear previous bids cleanly across Light DOM and all nested open Shadow DOMs
+  function clearPrevBids(root) {
+    if (!root || !root.querySelectorAll) return;
+    for (const el of root.querySelectorAll('[data-skydive-bid]')) {
+      el.removeAttribute('data-skydive-bid');
+    }
+    for (const el of root.querySelectorAll('*')) {
+      if (el.shadowRoot) clearPrevBids(el.shadowRoot);
+    }
   }
+  clearPrevBids(document);
 
   let nextBid = 1;
   const props = {};
@@ -111,10 +118,15 @@ _DOM_EXTRACT_JS = r"""
     if (tag === 'LI') return 'listitem';
     if (tag === 'P') return 'paragraph';
     if (tag === 'IMG') return 'img';
+    if (tag === 'CANVAS') return 'canvas';
     if (tag === 'ARTICLE') return 'article';
     if (tag === 'LABEL') return 'label';
     return 'generic';
   }
+
+  const INTERACTIVE_CURSORS = new Set([
+    'pointer', 'grab', 'grabbing', 'move', 'ew-resize', 'ns-resize', 'col-resize', 'row-resize'
+  ]);
 
   function isInteractive(el, style, rect, hasInteractiveAncestor) {
     const tag = el.tagName;
@@ -126,6 +138,9 @@ _DOM_EXTRACT_JS = r"""
     const role = (el.getAttribute && el.getAttribute('role') || '').trim().toLowerCase();
     if (INTERACTIVE_ROLES.has(role)) return true;
     if (el.isContentEditable) return true;
+    if (el.draggable === true || (el.getAttribute && el.getAttribute('draggable') === 'true')) {
+      return rect.width > 4 && rect.height > 4 && rect.width * rect.height < vw * vh * 0.65;
+    }
     if (el.hasAttribute && (el.hasAttribute('onclick') || el.hasAttribute('jsaction'))) {
       return rect.width > 4 && rect.height > 4 && rect.width * rect.height < vw * vh * 0.65;
     }
@@ -133,7 +148,7 @@ _DOM_EXTRACT_JS = r"""
     if (tabIdx !== null && tabIdx !== '' && parseInt(tabIdx, 10) >= 0) {
       return rect.width > 4 && rect.height > 4 && rect.width * rect.height < vw * vh * 0.65;
     }
-    if (!hasInteractiveAncestor && style.cursor === 'pointer') {
+    if (!hasInteractiveAncestor && INTERACTIVE_CURSORS.has(style.cursor)) {
       const area = rect.width * rect.height;
       // Avoid tagging gigantic page wrappers or tiny invisible dots
       if (area >= 40 && area < vw * vh * 0.45 && rect.width <= vw * 0.92 && rect.height <= 420) {
@@ -226,7 +241,7 @@ _DOM_EXTRACT_JS = r"""
     if (node.nodeType === Node.TEXT_NODE) {
       if (hasInteractiveAncestor) return;
       const t = cleanText(node.nodeValue, 180);
-      if (t && t.length >= 2) {
+      if (t && (t.length >= 2 || /[0-9A-Za-z%$€£¥]/.test(t))) {
         const pad = ' '.repeat(Math.min(depth, 6));
         lines.push(`${pad}StaticText '${t.replace(/'/g, "\\'")}'`);
         nodeCount++;
@@ -294,6 +309,16 @@ _DOM_EXTRACT_JS = r"""
       if (ariaExpanded === 'true' || ariaExpanded === 'false') extras.push(`expanded=${ariaExpanded}`);
       const ariaSelected = node.getAttribute('aria-selected');
       if (ariaSelected === 'true') extras.push(`selected=True`);
+      const ariaValNow = node.getAttribute('aria-valuenow');
+      if (ariaValNow !== null && ariaValNow !== '') {
+        extras.push(`value='${cleanText(ariaValNow, 30).replace(/'/g, "\\'")}'`);
+      }
+      if (node.draggable === true || node.getAttribute('draggable') === 'true') {
+        extras.push('draggable=True');
+      }
+      if (role === 'slider' && rect.width > 0) {
+        extras.push(`rect=(${Math.round(rect.x)},${Math.round(rect.y)},${Math.round(rect.width)}x${Math.round(rect.height)})`);
+      }
       if (node.disabled || node.getAttribute('aria-disabled') === 'true') extras.push('disabled');
       if (node === activeEl) extras.push('focused');
       if (tag === 'A') {
@@ -307,16 +332,28 @@ _DOM_EXTRACT_JS = r"""
       lines.push(`${pad}[${bid}] ${role} '${name}'${extraStr}`);
       nodeCount++;
       emittedInteractive = true;
-    } else if (hasSize && (HEADING_TAGS.has(tag) || role === 'dialog' || role === 'alertdialog' || role === 'alert' || role === 'table')) {
+    } else if (
+      hasSize && (
+        HEADING_TAGS.has(tag) || tag === 'CANVAS' ||
+        role === 'dialog' || role === 'alertdialog' || role === 'alert' || role === 'table' || role === 'region'
+      )
+    ) {
       const bid = String(nextBid++);
+      node.setAttribute('data-skydive-bid', bid);
+      const isGeomTarget = (tag === 'CANVAS' || role === 'region');
       props[bid] = {
         bbox: [Math.round(rect.x), Math.round(rect.y), Math.round(rect.width), Math.round(rect.height)],
         visibility: inViewport ? 1.0 : 0.0,
-        clickable: false,
-        set_of_marks: false,
+        clickable: isGeomTarget,
+        set_of_marks: isGeomTarget && inViewport,
       };
-      const name = HEADING_TAGS.has(tag) ? getAccessibleName(node).replace(/'/g, "\\'") : '';
-      lines.push(`${pad}[${bid}] ${role} '${name}'`);
+      const name = (HEADING_TAGS.has(tag) || role === 'region' || tag === 'CANVAS')
+        ? getAccessibleName(node).replace(/'/g, "\\'")
+        : '';
+      const rectSuffix = isGeomTarget
+        ? ` rect=(${Math.round(rect.x)},${Math.round(rect.y)},${Math.round(rect.width)}x${Math.round(rect.height)})`
+        : '';
+      lines.push(`${pad}[${bid}] ${role} '${name}'${rectSuffix}`);
       nodeCount++;
       if (HEADING_TAGS.has(tag)) return; // Already emitted heading text
     }
@@ -388,6 +425,43 @@ _EXTRACT_CONTENT_JS = r"""
     .filter(l => l.length > 0);
   parts.push('\n## Page Text\n' + cleanedLines.join('\n').slice(0, 18000));
   return parts.join('\n');
+}
+"""
+
+_FIND_IN_PAGE_JS = r"""
+(query) => {
+  const qRaw = String(query || '').trim();
+  if (!qRaw) return '[FIND_IN_PAGE] Empty query.';
+  const fullText = ((document.body && document.body.innerText) || '').replace(/\r/g, '');
+  const terms = qRaw.split('|').map(s => s.trim().toLowerCase()).filter(Boolean);
+  if (!terms.length) return '[FIND_IN_PAGE] Empty query.';
+  const low = fullText.toLowerCase();
+  const hitPositions = [];
+  for (const term of terms) {
+    let idx = 0;
+    while (idx < low.length) {
+      const found = low.indexOf(term, idx);
+      if (found === -1) break;
+      hitPositions.push([found, term.length]);
+      idx = found + Math.max(1, term.length);
+      if (hitPositions.length >= 200) break;
+    }
+  }
+  hitPositions.sort((a, b) => a[0] - b[0]);
+  // Merge overlapping context windows
+  const snippets = [];
+  let lastEnd = -1000;
+  for (const [pos, tlen] of hitPositions) {
+    if (pos < lastEnd - 60) continue;
+    const s = Math.max(0, pos - 260);
+    const e = Math.min(fullText.length, pos + tlen + 320);
+    lastEnd = e;
+    const excerpt = fullText.slice(s, e).replace(/\s+/g, ' ').trim();
+    snippets.push(`[Match ${snippets.length + 1} @char ${pos}] ...${excerpt}...`);
+    if (snippets.length >= 14) break;
+  }
+  return `[FIND_IN_PAGE query=${JSON.stringify(qRaw)} total_matches=${hitPositions.length} doc_chars=${fullText.length}]\n` +
+    (snippets.length ? snippets.join('\n\n') : '(No matches found on current page.)');
 }
 """
 
@@ -707,6 +781,103 @@ class LiveBrowserRunner:
                 extracted = str(page.evaluate(_EXTRACT_CONTENT_JS) or "")
                 return False, "", extracted
 
+            if fn == "find_in_page":
+                q = str(args[0] if args else kwargs.get("query", "")).strip()
+                found_txt = str(page.evaluate(_FIND_IN_PAGE_JS, q) or "")
+                return False, "", found_txt
+
+            if fn == "run_calc":
+                expr = str(args[0] if args else kwargs.get("expr", "")).strip()
+                val = safe_eval_calc(expr)
+                return False, "", f"[CALC VERIFIED] {expr} = {val}"
+
+            def _smooth_drag(fx: float, fy: float, tx: float, ty: float) -> None:
+                page.mouse.move(fx, fy)
+                page.wait_for_timeout(50)
+                page.mouse.down()
+                page.wait_for_timeout(50)
+                for step_i in range(1, 13):
+                    alpha = step_i / 12.0
+                    page.mouse.move(fx + (tx - fx) * alpha, fy + (ty - fy) * alpha)
+                    page.wait_for_timeout(15)
+                page.mouse.up()
+                page.wait_for_timeout(500)
+
+            def _parse_xy_str(raw_target: str) -> tuple[float, float] | None:
+                m = re.match(r"^@?\(?\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)?$", raw_target.strip())
+                return (float(m.group(1)), float(m.group(2))) if m else None
+
+            if fn in ("mouse_drag", "mouse_drag_and_drop"):
+                _smooth_drag(float(args[0]), float(args[1]), float(args[2]), float(args[3]))
+                return False, "", ""
+
+            if fn == "drag_and_drop":
+                src_raw = str(args[0] if len(args) > 0 else kwargs.get("from_bid", ""))
+                dst_raw = str(args[1] if len(args) > 1 else kwargs.get("to_bid", ""))
+                src_xy = _parse_xy_str(src_raw)
+                dst_xy = _parse_xy_str(dst_raw)
+                src_loc = None if src_xy else page.locator(f'[data-skydive-bid="{src_raw}"]').first
+                dst_loc = None if dst_xy else page.locator(f'[data-skydive-bid="{dst_raw}"]').first
+                if src_loc is not None and src_loc.count() == 0:
+                    raise ValueError(f"Drag source bid [{src_raw}] not found on current page.")
+                if dst_loc is not None and dst_loc.count() == 0:
+                    raise ValueError(f"Drag destination bid [{dst_raw}] not found on current page.")
+
+                def _center_of(loc_obj: Any, fallback_xy: tuple[float, float] | None) -> tuple[float, float]:
+                    if fallback_xy is not None:
+                        return fallback_xy
+                    loc_obj.scroll_into_view_if_needed(timeout=3000)
+                    bb = loc_obj.bounding_box(timeout=3000)
+                    if not bb:
+                        raise ValueError("Could not resolve bounding box for drag endpoint.")
+                    return (bb["x"] + bb["width"] / 2.0, bb["y"] + bb["height"] / 2.0)
+
+                fx, fy = _center_of(src_loc, src_xy)
+                tx, ty = _center_of(dst_loc, dst_xy)
+                if src_loc is not None and dst_loc is not None:
+                    try:
+                        src_loc.drag_to(dst_loc, timeout=4500)
+                        page.wait_for_timeout(350)
+                    except Exception:
+                        pass
+                    # If source remained stationary (pointer-event board rather than HTML5 DataTransfer), run smooth pointer drag
+                    still_same = False
+                    try:
+                        if src_loc.count() > 0:
+                            bb2 = src_loc.bounding_box(timeout=1000)
+                            if bb2:
+                                cx2, cy2 = bb2["x"] + bb2["width"] / 2.0, bb2["y"] + bb2["height"] / 2.0
+                                still_same = abs(cx2 - fx) < 5.0 and abs(cy2 - fy) < 5.0
+                    except Exception:
+                        still_same = False
+                    if still_same:
+                        _smooth_drag(fx, fy, tx, ty)
+                        # Final fallback for synthetic HTML5 DataTransfer drop handlers in headless Chromium
+                        try:
+                            if src_loc.count() > 0 and dst_loc.count() > 0:
+                                bb3 = src_loc.bounding_box(timeout=800)
+                                if bb3 and abs((bb3["x"] + bb3["width"] / 2.0) - fx) < 5.0:
+                                    page.evaluate(
+                                        """([sBid, dBid]) => {
+                                            const s = document.querySelector(`[data-skydive-bid="${sBid}"]`);
+                                            const d = document.querySelector(`[data-skydive-bid="${dBid}"]`);
+                                            if (!s || !d) return;
+                                            const dt = new DataTransfer();
+                                            s.dispatchEvent(new DragEvent('dragstart', {bubbles: true, cancelable: true, dataTransfer: dt}));
+                                            d.dispatchEvent(new DragEvent('dragenter', {bubbles: true, cancelable: true, dataTransfer: dt}));
+                                            d.dispatchEvent(new DragEvent('dragover', {bubbles: true, cancelable: true, dataTransfer: dt}));
+                                            d.dispatchEvent(new DragEvent('drop', {bubbles: true, cancelable: true, dataTransfer: dt}));
+                                            s.dispatchEvent(new DragEvent('dragend', {bubbles: true, cancelable: true, dataTransfer: dt}));
+                                        }""",
+                                        [src_raw, dst_raw],
+                                    )
+                                    page.wait_for_timeout(400)
+                        except Exception:
+                            pass
+                else:
+                    _smooth_drag(fx, fy, tx, ty)
+                return False, "", ""
+
             if fn == "mouse_click":
                 x = float(args[0])
                 y = float(args[1])
@@ -885,13 +1056,6 @@ class LiveBrowserRunner:
                 page.wait_for_timeout(600)
                 return False, "", ""
 
-            if fn == "drag_and_drop":
-                to_bid = str(args[1] if len(args) > 1 else kwargs.get("to_bid", ""))
-                target_loc = page.locator(f'[data-skydive-bid="{to_bid}"]').first
-                loc.drag_to(target_loc, timeout=6000)
-                page.wait_for_timeout(500)
-                return False, "", ""
-
             raise ValueError(f"Unsupported live-browser action: {fn!r}")
 
         try:
@@ -907,9 +1071,14 @@ class LiveBrowserRunner:
                     }
 
                 browser = p.chromium.launch(**launch_kwargs)
+                ver = browser.version or "134.0.0.0"
+                matched_ua = (
+                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                    f"AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{ver} Safari/537.36"
+                )
                 ctx_kwargs: dict[str, Any] = {
                     "viewport": {"width": self.viewport_width, "height": self.viewport_height},
-                    "user_agent": DEFAULT_USER_AGENT,
+                    "user_agent": matched_ua,
                     "locale": "en-US",
                     "timezone_id": "America/Los_Angeles",
                     "ignore_https_errors": True,

@@ -59,6 +59,7 @@ CONTENT_ROLES = frozenset(
         "list",
         "listitem",
         "img",
+        "canvas",
         "figure",
         "region",
         "banner",

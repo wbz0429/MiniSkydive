@@ -558,5 +558,78 @@ def test_rua_v5_crop_zoom_recovery_and_live_web_actions() -> None:
     assert any("2x Crop-Zoom" in str(p.get("text", "")) for p in s2_parts if p["type"] == "text")
 
 
+def test_rua_v6_safe_calc_and_evidence_ledger() -> None:
+    import pytest
+    from skydive_agent.browser_cua.safe_calc import safe_eval_calc
+
+    assert safe_eval_calc("round(sum([2140.50, 3480.25, 1875.00]), 2)") == "7495.75"
+    assert safe_eval_calc("days_between('2021-10-04', '2022-10-24')") == "385"
+    assert safe_eval_calc("len({2818, 7230} | {7230, 7540})") == "3"
+    assert safe_eval_calc("sum([x * 2 for x in [10, 20, 30] if x >= 15])") == "100"
+    assert sanitize_browsergym_action("run_calc('1 + 2')") == "run_calc('1 + 2')"
+    assert sanitize_browsergym_action("find_in_page('1.4.3|1.4.6')") == "find_in_page('1.4.3|1.4.6')"
+    assert sanitize_browsergym_action("mouse_drag(100, 200, 400, 200)") == "mouse_drag(100, 200, 400, 200)"
+
+    # Security checks: attribute access, imports, dunders, huge exponents must fail
+    for bad in ("().__class__", "__import__('os')", "9 ** 500", "open('/etc/passwd')"):
+        with pytest.raises(Exception):
+            safe_eval_calc(bad)
+
+    # Multi-page Evidence Ledger feeds prior page DOM snapshots & verified calculations to BOTH S1 and S2 Verifier
+    s1 = _FakeLLMClient(
+        [
+            json.dumps({"thought": "read p1", "memory": "p1", "next_goal": "go p2", "action": "click('2')"}),
+            json.dumps({"thought": "calc sum", "memory": "p1+p2", "next_goal": "calc", "action": "run_calc('120 + 380')"}),
+            json.dumps({"thought": "done", "memory": "500", "next_goal": "finish", "action": "send_msg_to_user('Total is 500')"}),
+        ]
+    )
+    s2 = _FakeLLMClient(
+        [
+            json.dumps({"approved": True, "reason": "Verified 120 on page 1 + 380 on page 2 = 500.", "missing_steps": "", "override_action": ""})
+        ]
+    )
+    cfg = BrowserCUAConfig(
+        arch="rua_dual_brain",
+        live_web_mode=False,
+        use_compact_axtree=True,
+        use_structured_memory=True,
+        use_s2_verifier=True,
+        use_zero_trust_verifier=True,
+        use_evidence_ledger=True,
+        use_calc_and_find_tools=True,
+        use_screenshot=False,
+    )
+    agent = MiniSkydiveBrowserCUAAgent(cfg, s1_client=s1, s2_client=s2)  # type: ignore[arg-type]
+
+    obs1 = {
+        "task_id": "led-1",
+        "goal_object": [{"type": "text", "text": "Sum page 1 and page 2"}],
+        "url": "https://app.example/ledger?page=1",
+        "axtree_txt": "RootWebArea 'Ledger P1'\n StaticText 'INV-1: 120'\n [2] link 'Page 2'",
+        "extra_element_properties": {"2": {"visibility": 1.0, "bbox": [10, 10, 60, 24], "clickable": True, "set_of_marks": True}},
+        "last_action_error": "",
+    }
+    obs2 = {
+        **obs1,
+        "url": "https://app.example/ledger?page=2",
+        "axtree_txt": "RootWebArea 'Ledger P2'\n StaticText 'INV-2: 380'",
+    }
+    act1, _ = agent.act(obs1)
+    assert act1 == "click('2')"
+    # Non-live BrowserGym run_calc remaps outward action to noop(100) while recording exact calculation in ledger
+    act2, _ = agent.act(obs2)
+    assert act2 == "noop(100)"
+    assert any("120 + 380 = 500" in c for c in agent.calc_ledger)
+
+    act3, info3 = agent.act(obs2)
+    assert act3 == "send_msg_to_user('Total is 500')"
+    assert "APPROVED" in info3["s2_verdict"]
+    # Verify S2 Zero-Trust Verifier saw Page 1's objective DOM StaticText AND the verified calculation!
+    s2_prompt_txt = s2.calls[0]["messages"][1]["content"][0]["text"]
+    assert "INV-1: 120" in s2_prompt_txt
+    assert "[CALC VERIFIED] 120 + 380 = 500" in s2_prompt_txt
+
+
+
 
 

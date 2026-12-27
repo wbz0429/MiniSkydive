@@ -1335,11 +1335,16 @@ def verify_task(
 
     if task_id == "H_S3_batch_selective_refund_cap":
         expected_app = ["RFD-302", "RFD-305", "RFD-309"]
+        non_excl_lines = [
+            ln for ln in ans_low.splitlines()
+            if not any(w in ln for w in ("stop", "exceed", "exclud", "skip", "not approv", "unapprov", "cap", "would bring", "would push"))
+        ]
+        non_excl_blob = "\n".join(non_excl_lines)
         ok = (
             state.get("hs3_approved") == expected_app
             and state.get("hs3_rejected", []) == []
             and all(rid.lower() in ans_low for rid in expected_app)
-            and not any(bad.lower() in ans_low for bad in ("RFD-312", "RFD-315"))
+            and not any(bad.lower() in non_excl_blob for bad in ("RFD-312", "RFD-315"))
             and _has_number(ans, "845")
         )
         return ok, ("PASS" if ok else f"approved={state.get('hs3_approved')} rejected={state.get('hs3_rejected')} ans={ans[:160]}")

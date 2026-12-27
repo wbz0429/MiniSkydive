@@ -27,6 +27,7 @@ ALLOWED_ACTIONS = frozenset(
         "mouse_down",
         "mouse_click",
         "mouse_dblclick",
+        "mouse_drag",
         "mouse_drag_and_drop",
         "mouse_upload_file",
         "keyboard_down",
@@ -45,6 +46,8 @@ ALLOWED_ACTIONS = frozenset(
         "scroll_to_top",
         "scroll_to_bottom",
         "extract_content",
+        "find_in_page",
+        "run_calc",
     }
 )
 

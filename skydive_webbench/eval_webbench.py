@@ -150,12 +150,10 @@ def build_skydive_cfg(args: argparse.Namespace, max_steps: int) -> BrowserCUACon
     if args.preset == "rua_v4":
         return BrowserCUAConfig(**v4, **common)
     if args.preset in ("rua_v5", "rua_v6"):
-        # Note: rua_v6 flags will extend this preset cleanly in Step 4
         extra: dict[str, Any] = dict(use_zero_trust_verifier=True, use_crop_zoom_recovery=True)
         if args.preset == "rua_v6":
-            for flag in ("use_calc_tool", "use_canvas_grid_overlay", "use_search_failover"):
-                if hasattr(BrowserCUAConfig, flag):
-                    extra[flag] = True
+            extra["use_evidence_ledger"] = True
+            extra["use_calc_and_find_tools"] = True
         return BrowserCUAConfig(**v4, **extra, **common)
     raise ValueError(f"Unknown preset: {args.preset}")
 

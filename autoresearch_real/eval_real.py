@@ -274,11 +274,13 @@ def main() -> int:
     parser.add_argument("--crop-zoom", action="store_true")
     parser.add_argument("--s2-verifier", action="store_true")
     parser.add_argument("--zero-trust-verifier", action="store_true")
+    parser.add_argument("--evidence-ledger", action="store_true")
+    parser.add_argument("--calc-and-find", action="store_true")
     parser.add_argument("--s2-initial-plan", action="store_true")
     parser.add_argument(
         "--preset",
         default="",
-        choices=["", "baseline", "rua_full", "rua_v3", "rua_v4", "rua_v5"],
+        choices=["", "baseline", "rua_full", "rua_v3", "rua_v4", "rua_v5", "rua_v6"],
         help="Shorthand preset flags",
     )
     parser.add_argument("--append-tsv", action="store_true")
@@ -286,7 +288,7 @@ def main() -> int:
     parser.add_argument("--notes", default="")
     args = parser.parse_args()
 
-    if args.preset in ("rua_full", "rua_v3", "rua_v4", "rua_v5"):
+    if args.preset in ("rua_full", "rua_v3", "rua_v4", "rua_v5", "rua_v6"):
         args.arch = "rua_dual_brain"
         args.compact_axtree = True
         args.som = True
@@ -296,14 +298,17 @@ def main() -> int:
         args.structured_memory = True
         args.stagnation_recovery = True
         args.s2_verifier = True
-        if args.preset in ("rua_v3", "rua_v4", "rua_v5"):
+        if args.preset in ("rua_v3", "rua_v4", "rua_v5", "rua_v6"):
             args.multiaction = True
-        if args.preset in ("rua_v4", "rua_v5"):
+        if args.preset in ("rua_v4", "rua_v5", "rua_v6"):
             args.prev_screenshot = True
             args.axtree_max_chars = max(args.axtree_max_chars, 80000)
-        if args.preset == "rua_v5":
+        if args.preset in ("rua_v5", "rua_v6"):
             args.zero_trust_verifier = True
             args.crop_zoom = True
+        if args.preset == "rua_v6":
+            args.evidence_ledger = True
+            args.calc_and_find = True
 
     version, tasks = resolve_task_list(args.split)
 
@@ -334,6 +339,8 @@ def main() -> int:
         use_crop_zoom_recovery=args.crop_zoom,
         use_s2_verifier=args.s2_verifier,
         use_zero_trust_verifier=args.zero_trust_verifier,
+        use_evidence_ledger=args.evidence_ledger,
+        use_calc_and_find_tools=args.calc_and_find,
         use_s2_initial_plan=args.s2_initial_plan,
         trace_dir=str(traces_dir),
     )

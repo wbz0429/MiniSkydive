@@ -23,6 +23,7 @@ from .axtree_som import (
     render_som_screenshot,
 )
 from .llm_bridge import BrowserCUAClient, LLMConfigSpec, load_maas_credentials
+from .safe_calc import safe_eval_calc
 
 BASIC_ACTION_DOCS = """Available actions (emit exactly ONE valid Python-style call):
 - click(bid: str) — click element by bid, e.g. click('42')
@@ -39,8 +40,9 @@ BASIC_ACTION_DOCS = """Available actions (emit exactly ONE valid Python-style ca
 EXTENDED_ACTION_DOCS = BASIC_ACTION_DOCS + """
 - dblclick(bid: str) — double-click element
 - focus(bid: str) — focus an element
-- drag_and_drop(from_bid: str, to_bid: str) — drag element to target
-- mouse_click(x: float, y: float) — click exact viewport pixel coordinates @(x,y) when bid click fails or element has no bid
+- drag_and_drop(from_bid: str, to_bid: str) — drag element to target drop zone
+- mouse_click(x: float, y: float) — click exact viewport pixel coordinates @(x,y) when bid click fails or targeting a <canvas>/slider position
+- mouse_drag(from_x: float, from_y: float, to_x: float, to_y: float) — smooth pointer drag between viewport coordinates
 - keyboard_press(key: str) — press key globally (e.g. 'Enter', 'Escape', 'Tab', 'ArrowDown', 'Backspace')
 - keyboard_type(text: str) — type text into currently focused control (useful for custom comboboxes/date inputs)
 - go_back() — browser Back button
@@ -50,11 +52,17 @@ EXTENDED_ACTION_DOCS = BASIC_ACTION_DOCS + """
 
 LIVE_WEB_EXTRA_DOCS = """
 - search_web(query: str) — run a web search query directly in the browser (use to find official websites, articles, prices, specs, docs)
-- scroll_element(bid: str, delta_y: float) — scroll INSIDE a specific inner scrollable sidebar, dropdown, or table container
+- scroll_element(bid: str, delta_y: float) — scroll INSIDE a specific inner scrollable sidebar, dropdown, or virtualized table container
 - scroll_to_top() / scroll_to_bottom() — jump to top or bottom of the page
-- extract_content() — extract clean full-page structured text & tables from the current page into observation context
+- extract_content() — extract clean structured text & tables from the top of the current page into observation context
 - upload_file(bid: str, filename: str) — attach a harmless auto-generated SANDBOX dummy file (e.g. upload_file('9', 'resume.pdf')) to a file input. Give only a plain file NAME; real local/system paths are never accessible.
 - new_tab(url: str) / tab_close() — open a URL in a new tab or close the current tab"""
+
+CALC_TOOL_DOC = """
+- run_calc(expr: str) — evaluate an exact deterministic Python math/set/date expression (e.g. run_calc("round(sum([2140.5, 3480.25]), 2)"), run_calc("len({7230, 7231} | {7230, 7540})"), or run_calc("days_between('2021-10-04', '2022-10-24')")). Always use run_calc instead of mental arithmetic whenever summing 4+ numbers, converting rates, deduplicating ID sets, or computing calendar day spans."""
+
+FIND_IN_PAGE_DOC = """
+- find_in_page(query: str) — search the ENTIRE full-page text (even 500KB+ specs/articles beyond extract_content truncation) for a case-insensitive phrase or '|'-separated terms (e.g. find_in_page('1.4.3|1.4.6|contrast ratio')) and return contextual excerpts."""
 
 
 @dataclass
@@ -99,6 +107,11 @@ class BrowserCUAConfig:
     use_zero_trust_verifier: bool = False
     max_verifier_rejections: int = 2
     use_s2_initial_plan: bool = False
+    # RUA v6 General Primitives
+    use_evidence_ledger: bool = False
+    evidence_ledger_max_pages: int = 12
+    evidence_ledger_chars_per_page: int = 2400
+    use_calc_and_find_tools: bool = False
     history_window: int = 40
     trace_dir: str = ""
 
@@ -195,6 +208,97 @@ class MiniSkydiveBrowserCUAAgent:
         self.s2_calls: int = 0
         self.task_id: str = ""
         self.goal_text: str = ""
+        self.evidence_ledger: dict[str, str] = {}
+        self.calc_ledger: list[str] = []
+
+    def _build_action_docs(self) -> str:
+        docs = EXTENDED_ACTION_DOCS if self.cfg.use_extended_actions else BASIC_ACTION_DOCS
+        if self.cfg.live_web_mode:
+            docs += LIVE_WEB_EXTRA_DOCS
+            if self.cfg.use_calc_and_find_tools:
+                docs += FIND_IN_PAGE_DOC
+        if self.cfg.use_calc_and_find_tools:
+            docs += CALC_TOOL_DOC
+        return docs
+
+    def _record_page_evidence(self, url: str, raw_ax: str, extra_page_text: str) -> None:
+        """Deterministically capture an objective DOM/calculation digest directly from harness observations."""
+        if extra_page_text:
+            for ln in extra_page_text.splitlines():
+                if ln.startswith("[CALC VERIFIED]") and ln not in self.calc_ledger:
+                    self.calc_ledger.append(ln)
+                    if len(self.calc_ledger) > 16:
+                        self.calc_ledger.pop(0)
+
+        if not self.cfg.use_evidence_ledger or not url or url == "about:blank":
+            return
+
+        digest_parts: list[str] = []
+        if extra_page_text:
+            if extra_page_text.startswith("[FIND_IN_PAGE"):
+                digest_parts.append(extra_page_text[:1400])
+            elif "## Extracted Tables" in extra_page_text:
+                tbl_sec = extra_page_text.split("## Page Text", 1)[0].strip()
+                if tbl_sec:
+                    digest_parts.append(tbl_sec[:1400])
+
+        content_lines: list[str] = []
+        for raw_ln in (raw_ax or "").splitlines():
+            s = raw_ln.strip()
+            if not s:
+                continue
+            if s.startswith("RootWebArea ") or "StaticText " in s:
+                content_lines.append(s)
+            elif any(
+                tok in s
+                for tok in (
+                    " heading ",
+                    " alert ",
+                    " status ",
+                    " dialog ",
+                    " gridcell ",
+                    "value='",
+                    "checked=True",
+                    "checked=true",
+                    "selected=True",
+                )
+            ):
+                content_lines.append(s)
+            if sum(len(x) + 1 for x in content_lines) >= self.cfg.evidence_ledger_chars_per_page:
+                break
+
+        if content_lines:
+            digest_parts.append("\n".join(content_lines))
+        digest = "\n".join(digest_parts).strip()
+        if not digest:
+            return
+        capped = digest[: self.cfg.evidence_ledger_chars_per_page]
+        # Maintain MRU order across distinct visited URLs
+        if url in self.evidence_ledger:
+            del self.evidence_ledger[url]
+        self.evidence_ledger[url] = f"(Step {self.step_count})\n{capped}"
+        while len(self.evidence_ledger) > self.cfg.evidence_ledger_max_pages:
+            oldest_key = next(iter(self.evidence_ledger))
+            del self.evidence_ledger[oldest_key]
+
+    def _format_evidence_ledger(self, *, exclude_url: str = "") -> str:
+        if not self.cfg.use_evidence_ledger and not self.calc_ledger:
+            return ""
+        sections: list[str] = []
+        if self.calc_ledger:
+            sections.append("## Verified Calculations (Exact AST Scratchpad)\n" + "\n".join(self.calc_ledger))
+        if self.cfg.use_evidence_ledger and self.evidence_ledger:
+            prior_items = [
+                f"### URL: {u} {snap}"
+                for u, snap in self.evidence_ledger.items()
+                if u != exclude_url
+            ]
+            if prior_items:
+                sections.append(
+                    "## Prior Visited Pages (Harness-Recorded DOM Ground Truth)\n"
+                    + "\n\n".join(prior_items)
+                )
+        return "\n\n".join(sections)
 
     @staticmethod
     def _is_placeholder_answer(action: str) -> bool:
@@ -333,9 +437,7 @@ class MiniSkydiveBrowserCUAAgent:
         img_url: str | None,
         last_error: str,
     ) -> list[dict[str, Any]]:
-        action_docs = EXTENDED_ACTION_DOCS if self.cfg.use_extended_actions else BASIC_ACTION_DOCS
-        if self.cfg.live_web_mode:
-            action_docs = action_docs + LIVE_WEB_EXTRA_DOCS
+        action_docs = self._build_action_docs()
         sys_prompt = (
             "You are a web browser assistant. Review the user's goal, the current page accessibility tree, "
             "and screenshot, then output your next single browser action inside a fenced code block like:\n"
@@ -410,9 +512,7 @@ class MiniSkydiveBrowserCUAAgent:
         crop_zoom_url: str | None = None,
         extra_page_text: str = "",
     ) -> list[dict[str, Any]]:
-        action_docs = EXTENDED_ACTION_DOCS if self.cfg.use_extended_actions else BASIC_ACTION_DOCS
-        if self.cfg.live_web_mode:
-            action_docs = action_docs + LIVE_WEB_EXTRA_DOCS
+        action_docs = self._build_action_docs()
         som_note = (
             "The screenshot has color-coded Set-of-Mark `[bid]` badges matching the bids in the Accessibility Tree. "
             if self.cfg.use_som
@@ -487,6 +587,11 @@ Return a single JSON object with keys:
         if verifier_feedback:
             advisory_blocks.append(
                 f"# SYSTEM-2 VERIFIER REJECTED EARLY FINISH (MUST COMPLETE)\n{verifier_feedback}"
+            )
+        ledger_block = self._format_evidence_ledger(exclude_url=str(telemetry_header.splitlines()[0].replace("URL: ", "").strip()))
+        if ledger_block:
+            advisory_blocks.append(
+                f"# Harness-Verified Prior Page & Calculation Ledger\n{ledger_block}"
             )
 
         advisory_text = ("\n\n" + "\n\n".join(advisory_blocks)) if advisory_blocks else ""
@@ -565,14 +670,13 @@ Return a single JSON object with keys:
         goal requirement directly from raw on-screen evidence and the action history.
         """
         self.s2_calls += 1
-        action_docs = EXTENDED_ACTION_DOCS if self.cfg.use_extended_actions else BASIC_ACTION_DOCS
-        if self.cfg.live_web_mode:
-            action_docs = action_docs + LIVE_WEB_EXTRA_DOCS
+        action_docs = self._build_action_docs()
         zero_trust_note = (
             "\nZERO-TRUST ADVERSARIAL AUDIT PROTOCOL:\n"
-            "- Be SKEPTICAL of the fast agent's claim in `proposed_action`! Treat it as UNVERIFIED until proven by direct on-screen evidence in the Screenshot and Accessibility Tree.\n"
+            "- Be SKEPTICAL of the fast agent's claim in `proposed_action`! Treat it as UNVERIFIED until proven by direct on-screen evidence in the Screenshot, Accessibility Tree, and (when present) the Harness-Verified Prior Page & Calculation Ledger.\n"
+            "- For multi-page or multi-tab synthesis tasks where earlier pages are no longer on screen, `# Harness-Verified Prior Page & Calculation Ledger` contains objective DOM text/tables and exact calculator outputs recorded directly by the browser harness on prior steps (NOT self-reported by the agent) — use it alongside the current page to verify multi-page sums, joins, and comparisons without forcing redundant page re-visits.\n"
             "- Break the User Goal into atomic requirements and check EACH ONE character-by-character: exact entity/identifier spelling (NEVER approve a near-homograph or similarly named substitute!), exact action type, exact parameters/filters/counts, and whether final submission confirmation is visible on screen.\n"
-            "- READ-ONLY ISOLATION: If the current screen ALREADY satisfies every requirement (e.g., filtered search results are displayed with all requested criteria), APPROVE immediately — do NOT emit a click that opens popups or disrupts the valid final page state!\n"
+            "- READ-ONLY ISOLATION: If the current screen (plus Harness-Verified Prior Page Ledger for multi-page tasks) ALREADY satisfies every requirement, APPROVE immediately — do NOT emit a click that opens popups or disrupts the valid final page state!\n"
             if self.cfg.use_zero_trust_verifier
             else ""
         )
@@ -604,6 +708,13 @@ Return STRICT JSON ONLY:
         extra_text_section = (
             f"# Extracted Page Text\n{extra_page_text[:15000]}\n\n" if extra_page_text else ""
         )
+        cur_url_hdr = str(telemetry_header.splitlines()[0].replace("URL: ", "").strip()) if telemetry_header else ""
+        ledger_txt = self._format_evidence_ledger(exclude_url=cur_url_hdr)
+        ledger_section = (
+            f"# Harness-Verified Prior Page & Calculation Ledger (Objective DOM Ground Truth — NOT Agent Claims)\n{ledger_txt}\n\n"
+            if ledger_txt
+            else ""
+        )
         user_parts: list[dict[str, Any]] = [
             {
                 "type": "text",
@@ -612,10 +723,11 @@ Return STRICT JSON ONLY:
                     f"# Proposed Final Action\n{proposed_action}\n\n"
                     f"{memory_section}"
                     f"# Action History\n{self._format_history()}\n\n"
+                    f"{ledger_section}"
                     f"# Current Browser State\n{telemetry_header}\n\n"
                     f"{extra_text_section}"
                     f"# Current Page AX-Tree\n{ax_str[:60000]}\n\n"
-                    "Audit strictly against direct on-screen evidence and return JSON."
+                    "Audit strictly against direct on-screen + harness-ledger evidence and return JSON."
                 ),
             }
         ]
@@ -704,6 +816,7 @@ Return STRICT JSON ONLY:
             self.s2_calls += 1
 
         extra_page_text = str(obs.get("page_text") or "").strip()
+        self._record_page_evidence(url, str(obs.get("axtree_txt") or ""), extra_page_text)
         crop_zoom_url: str | None = None
         if use_s2_for_step and self.cfg.use_crop_zoom_recovery and self.traces:
             stuck_bid = self._extract_target_bid(self.traces[-1].action)
@@ -752,6 +865,27 @@ Return STRICT JSON ONLY:
 
         action = turn.action
         s2_verdict = ""
+
+        # Support run_calc(...) natively inside non-live BrowserGym harnesses (e.g. REAL Bench)
+        if not self.cfg.live_web_mode and "run_calc(" in action:
+            remapped_lines: list[str] = []
+            for sub_act in [c.strip() for c in action.splitlines() if c.strip()]:
+                if sub_act.startswith("run_calc("):
+                    try:
+                        import ast as _ast
+
+                        call_node = _ast.parse(sub_act, mode="eval").body
+                        if isinstance(call_node, _ast.Call) and call_node.args:
+                            expr_str = str(_ast.literal_eval(call_node.args[0]))
+                            val_str = safe_eval_calc(expr_str)
+                            entry = f"[CALC VERIFIED] {expr_str} = {val_str}"
+                            if entry not in self.calc_ledger:
+                                self.calc_ledger.append(entry)
+                    except Exception as calc_exc:
+                        self.calc_ledger.append(f"[CALC ERROR] {sub_act}: {calc_exc}")
+                else:
+                    remapped_lines.append(sub_act)
+            action = "\n".join(remapped_lines) if remapped_lines else "noop(100)"
 
         # Deterministic guard: a terminal answer that is empty / a placeholder (e.g. send_msg_to_user('...'))
         # can never satisfy the user, regardless of what the page shows.
