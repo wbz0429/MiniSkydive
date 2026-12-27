@@ -101,6 +101,10 @@ class LLMResponse:
     raw_usage: dict[str, Any] = field(default_factory=dict)
 
 
+class NonRetryableLLMError(RuntimeError):
+    """Raised on deterministic HTTP 4xx errors where further retries cannot succeed."""
+
+
 class BrowserCUAClient:
     """Synchronous retry-safe Vision LLM client for BrowserGym step execution."""
 
@@ -202,8 +206,18 @@ class BrowserCUAClient:
                     last_err = RuntimeError(f"HTTP {resp.status_code}: {resp.text[:240]}")
                     time.sleep(min(2.5 * (attempt + 1), 10.0))
                     continue
+                if resp.status_code in (401, 403, 404):
+                    raise NonRetryableLLMError(
+                        f"HTTP {resp.status_code} ({payload.get('model')}): {resp.text[:240]}"
+                    )
                 if resp.status_code == 400:
                     body_snippet = resp.text[:320]
+                    raw_txt = resp.text or ""
+                    if '"stage":"receiving_response"' in raw_txt or '"stage": "receiving_response"' in raw_txt:
+                        # Upstream mid-generation refusal (e.g. OpenAI Responses API invalid_prompt); fail fast so S2->S1 failover is immediate.
+                        raise NonRetryableLLMError(
+                            f"HTTP 400 upstream_receiving_response ({payload.get('model')}): {body_snippet}"
+                        )
                     print(f"[BrowserCUAClient HTTP 400] model={payload.get('model')} body={body_snippet}", flush=True)
                     if "chat_template_kwargs" in payload:
                         payload.pop("chat_template_kwargs", None)
@@ -221,7 +235,7 @@ class BrowserCUAClient:
                         payload.pop("temperature", None)
                         last_err = RuntimeError(f"HTTP 400: {body_snippet}")
                         continue
-                    raise RuntimeError(f"HTTP 400 ({payload.get('model')}): {body_snippet}")
+                    raise NonRetryableLLMError(f"HTTP 400 ({payload.get('model')}): {body_snippet}")
                 resp.raise_for_status()
                 data = resp.json()
                 choice = (data.get("choices") or [{}])[0]
@@ -246,6 +260,8 @@ class BrowserCUAClient:
                     model=str(data.get("model") or payload["model"]),
                     raw_usage=usage,
                 )
+            except NonRetryableLLMError:
+                raise
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_err = exc
                 time.sleep(min(2.0 * (attempt + 1), 6.0))

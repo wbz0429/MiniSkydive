@@ -734,11 +734,19 @@ Return STRICT JSON ONLY:
         if img_url:
             user_parts.append({"type": "image_url", "image_url": {"url": img_url, "detail": "auto"}})
 
-        def _attempt(parts: list[dict[str, Any]]) -> tuple[bool, str, str | None]:
-            resp = self._s2.complete(
+        def _attempt(
+            parts: list[dict[str, Any]],
+            *,
+            client: BrowserCUAClient | None = None,
+            effort: str | None = None,
+        ) -> tuple[bool, str, str | None]:
+            target_client = client or self._s2
+            kw: dict[str, Any] = {"json_mode": True, "max_tokens": 8192}
+            if effort:
+                kw["reasoning_effort"] = effort
+            resp = target_client.complete(
                 [{"role": "system", "content": sys_prompt}, {"role": "user", "content": parts}],
-                json_mode=True,
-                max_tokens=8192,
+                **kw,
             )
             self.total_prompt_tokens += resp.prompt_tokens
             self.total_completion_tokens += resp.completion_tokens
@@ -756,19 +764,33 @@ Return STRICT JSON ONLY:
                 override_clean = None
             return approved, f"{reason} {missing}".strip(), override_clean
 
+        s2_err: Exception | None = None
         try:
             return _attempt(user_parts)
-        except Exception:
-            pass
-        try:
-            # Retry once with a lighter, text-only payload (gateway 4xx/5xx on large multimodal bodies, JSON glitches)
-            light_text = user_parts[0]["text"]
-            if len(light_text) > 30000:
-                light_text = light_text[:30000] + "\n... [truncated for retry]"
-            return _attempt([{"type": "text", "text": light_text}])
-        except Exception:
-            # Never block completion on repeated verifier failure
-            return True, "verifier_fallback_approve", None
+        except Exception as exc:
+            s2_err = exc
+
+        is_hetero = (self._s2 is not self._s1) and (
+            getattr(getattr(self._s2, "spec", None), "model", "s2")
+            != getattr(getattr(self._s1, "spec", None), "model", "s1")
+        )
+        is_upstream_refusal = "upstream_receiving_response" in str(s2_err or "")
+        if not is_upstream_refusal:
+            try:
+                # Retry once with a lighter, text-only payload (gateway 4xx/5xx on large multimodal bodies, JSON glitches)
+                light_text = user_parts[0]["text"]
+                if len(light_text) > 30000:
+                    light_text = light_text[:30000] + "\n... [truncated for retry]"
+                return _attempt([{"type": "text", "text": light_text}])
+            except Exception:
+                pass
+        if is_hetero:
+            try:
+                return _attempt(user_parts, client=self._s1, effort=self.cfg.s2_reasoning_effort)
+            except Exception:
+                pass
+        # Never block completion on repeated verifier failure
+        return True, "verifier_fallback_approve", None
 
     def act(self, obs: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         """Process one BrowserGym observation and return `(action_str, info_dict)`."""
@@ -844,9 +866,13 @@ Return STRICT JSON ONLY:
             resp = active_client.complete(messages, json_mode=json_mode)
         except Exception:
             if active_client is not self._s1:
-                # Graceful fallback to S1 if S2 hits a transient provider error
+                # Graceful fallback to S1 (at S2 reasoning effort) if S2 hits a transient provider error or upstream refusal
                 brain_label = "S1_fallback"
-                resp = self._s1.complete(messages, json_mode=json_mode)
+                resp = self._s1.complete(
+                    messages,
+                    json_mode=json_mode,
+                    reasoning_effort=self.cfg.s2_reasoning_effort,
+                )
             else:
                 raise
         self.total_prompt_tokens += resp.prompt_tokens

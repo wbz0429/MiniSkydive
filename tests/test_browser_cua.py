@@ -14,7 +14,13 @@ from skydive_agent.browser_cua.axtree_som import (
     format_compact_axtree,
     render_som_screenshot,
 )
-from skydive_agent.browser_cua.llm_bridge import BrowserCUAClient, LLMConfigSpec, LLMResponse, _is_direct_ip_or_local
+from skydive_agent.browser_cua.llm_bridge import (
+    BrowserCUAClient,
+    LLMConfigSpec,
+    LLMResponse,
+    NonRetryableLLMError,
+    _is_direct_ip_or_local,
+)
 
 
 class _FakeLLMClient:
@@ -631,6 +637,89 @@ def test_rua_v6_safe_calc_and_evidence_ledger() -> None:
     s2_prompt_txt = s2.calls[0]["messages"][1]["content"][0]["text"]
     assert "INV-1: 120" in s2_prompt_txt
     assert "[CALC VERIFIED] 120 + 380 = 500" in s2_prompt_txt
+
+
+def test_llm_bridge_fast_fail_on_upstream_receiving_response_400_and_hetero_s2_failover() -> None:
+    import httpx
+    import pytest
+
+    call_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "invalid_request",
+                    "stage": "receiving_response",
+                    "retryable": False,
+                }
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    mock_http = httpx.Client(transport=transport)
+    s2_client = BrowserCUAClient(
+        LLMConfigSpec(
+            base_url="http://127.0.0.1:8088/v1",
+            api_token="tok",
+            model="gpt-6.2-sol",
+            reasoning_effort="high",
+            max_retries=6,
+        ),
+        http_client=mock_http,
+    )
+    try:
+        with pytest.raises(NonRetryableLLMError):
+            s2_client.complete([{"role": "user", "content": "test"}], json_mode=True)
+        # Must fail fast on attempt 1 without burning 6 retries
+        assert call_count == 1
+
+        # Verify heterogeneous S2 pre-finish verifier fails over to S1 at S2 reasoning effort instead of blind approve
+        s1_stub = _FakeLLMClient(
+            [
+                json.dumps({"thought": "finish", "memory": "m", "next_goal": "g", "action": "send_msg_to_user('draft')"}),
+                json.dumps(
+                    {
+                        "approved": False,
+                        "reason": "Submit button not clicked yet.",
+                        "missing_steps": "Click Submit.",
+                        "override_action": "click('9')",
+                    }
+                ),
+            ]
+        )
+        cfg = BrowserCUAConfig(
+            arch="rua_dual_brain",
+            s1_model="deepseek-v4-1-flash-1214",
+            s1_reasoning_effort="low",
+            s2_model="gpt-6.2-sol",
+            s2_reasoning_effort="high",
+            use_structured_memory=True,
+            use_s2_verifier=True,
+            use_zero_trust_verifier=True,
+            use_screenshot=False,
+        )
+        agent = MiniSkydiveBrowserCUAAgent(cfg, s1_client=s1_stub, s2_client=s2_client)  # type: ignore[arg-type]
+        obs = {
+            "task_id": "failover-1",
+            "goal_object": [{"type": "text", "text": "Submit form"}],
+            "url": "https://app.example/form",
+            "axtree_txt": "RootWebArea 'Form'\n [9] button 'Submit'",
+            "extra_element_properties": {"9": {"visibility": 1.0, "bbox": [10, 10, 60, 24], "clickable": True, "set_of_marks": True}},
+            "last_action_error": "",
+        }
+        act, info = agent.act(obs)
+        assert act == "click('9')"
+        assert info["brain"] == "S2_verify_reject"
+        assert call_count == 2  # only 1 S2 attempt before immediate failover to S1(high)
+        assert s1_stub.calls[-1]["kwargs"].get("reasoning_effort") == "high"
+    finally:
+        mock_http.close()
+
 
 
 
