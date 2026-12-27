@@ -210,6 +210,7 @@ def main() -> int:
         nargs="*",
         default=[
             "bu201_rua_v6_ds41_dev20",
+            "bu203_rua_v6_hetero_s2_dev20",
             "bu101_rua_v5p_ds41_dev20",
             "ctrl102_bcode0120_ds41_dev20",
             "ctrl101_bu0137_ds41_dev20",
@@ -220,7 +221,14 @@ def main() -> int:
     ap.add_argument(
         "--real-exps",
         nargs="*",
-        default=["exp102_full111_rua_v5p_ds41", "exp101_full111_official_demo_ds41", "exp006_full111_rua_v4", "exp008_full111_rua_v5"],
+        default=[
+            "exp202_full111_rua_v6_hetero_s2",
+            "exp201_full111_rua_v6_ds41",
+            "exp102_full111_rua_v5p_ds41",
+            "exp101_full111_official_demo_ds41",
+            "exp006_full111_rua_v4",
+            "exp008_full111_rua_v5",
+        ],
     )
     ap.add_argument("--out-json", default=str(BU_DIR / "comparison_summary.json"))
     args = ap.parse_args()

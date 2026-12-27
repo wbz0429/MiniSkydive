@@ -549,9 +549,11 @@ def build_visualizer(
             per_site[t["site"]]["passed"] += 1
 
     leaderboard = list(PUBLISHED_LEADERBOARD)
-    # Include same-model DeepSeek v4.1 head-to-head arms if present
+    # Include same-model DeepSeek v4.1 & frozen RUA v6 head-to-head arms if present
     exp101_s = REAL_DIR / "logs" / "exp101_full111_official_demo_ds41" / "summary.json"
     exp102_s = REAL_DIR / "logs" / "exp102_full111_rua_v5p_ds41" / "summary.json"
+    exp201_s = REAL_DIR / "logs" / "exp201_full111_rua_v6_ds41" / "summary.json"
+    exp202_s = REAL_DIR / "logs" / "exp202_full111_rua_v6_hetero_s2" / "summary.json"
     exp101_map: dict[str, bool] = {}
     exp102_map: dict[str, bool] = {}
     real_head2head: dict[str, Any] = {}
@@ -573,25 +575,31 @@ def build_visualizer(
             "wall_s": d101.get("wall_s", 0.0),
             "per_site": d101.get("per_site", {}),
         }
-    if exp102_s.is_file():
-        d102 = json.loads(exp102_s.read_text(encoding="utf-8"))
-        exp102_map = {r["task_name"]: bool(r.get("success")) for r in d102.get("records", [])}
-        if primary_exp_id != "exp102_full111_rua_v5p_ds41":
-            leaderboard.append(
-                {
-                    "name": "MiniSkydive RUA v5+ + DeepSeek v4.1 (exp102)",
-                    "score": round(float(d102.get("pass_rate_pct", 0.0)), 1),
-                    "kind": "ours",
-                }
-            )
-        real_head2head["skydive_rua_v5p_ds41"] = {
-            "passed": d102.get("passed", 0),
-            "total": d102.get("total", 111),
-            "pass_rate_pct": d102.get("pass_rate_pct", 0.0),
-            "avg_steps": d102.get("avg_steps", 0.0),
-            "wall_s": d102.get("wall_s", 0.0),
-            "per_site": d102.get("per_site", {}),
-        }
+    for key_name, lb_label, spath, eid in [
+        ("skydive_rua_v5p_ds41", "MiniSkydive RUA v5+ + DeepSeek v4.1 (exp102)", exp102_s, "exp102_full111_rua_v5p_ds41"),
+        ("skydive_rua_v6_ds41", "MiniSkydive RUA v6 (Frozen) + DeepSeek v4.1 (exp201)", exp201_s, "exp201_full111_rua_v6_ds41"),
+        ("skydive_rua_v6_hetero_s2", "MiniSkydive RUA v6 (Frozen, Hetero S2 gpt-6.2-sol)", exp202_s, "exp202_full111_rua_v6_hetero_s2"),
+    ]:
+        if spath.is_file():
+            dd = json.loads(spath.read_text(encoding="utf-8"))
+            if eid == "exp102_full111_rua_v5p_ds41":
+                exp102_map = {r["task_name"]: bool(r.get("success")) for r in dd.get("records", [])}
+            if primary_exp_id != eid:
+                leaderboard.append(
+                    {
+                        "name": lb_label,
+                        "score": round(float(dd.get("pass_rate_pct", 0.0)), 1),
+                        "kind": "ours",
+                    }
+                )
+            real_head2head[key_name] = {
+                "passed": dd.get("passed", 0),
+                "total": dd.get("total", 111),
+                "pass_rate_pct": dd.get("pass_rate_pct", 0.0),
+                "avg_steps": dd.get("avg_steps", 0.0),
+                "wall_s": dd.get("wall_s", 0.0),
+                "per_site": dd.get("per_site", {}),
+            }
 
     for t in tasks_out:
         tn = t["task_name"]
