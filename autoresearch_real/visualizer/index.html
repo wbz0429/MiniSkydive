@@ -65,6 +65,9 @@
     .bar-track { height: 14px; background: var(--surface-2); border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
     .bar-fill { height: 100%; border-radius: 999px; background: #475569; transition: width 0.5s ease; }
     .bar-row.ours .bar-fill { background: linear-gradient(90deg, #22c55e, #38bdf8); box-shadow: 0 0 12px rgba(56,189,248,0.45); }
+    .bar-row.control .bar-label { color: #fcd34d; font-weight: 600; }
+    .bar-row.control .bar-fill { background: linear-gradient(90deg, #f59e0b, #fbbf24); }
+    .bar-row.control .bar-pct { color: #fcd34d; }
     .bar-pct { text-align: right; font-variant-numeric: tabular-nums; font-weight: 700; }
     .bar-row.ours .bar-pct { color: #4ade80; }
 
@@ -183,6 +186,17 @@
 
     <section class="kpi-grid" id="kpiGrid"></section>
 
+    <section class="grid-2" id="multiAgentSection" style="display:none;">
+      <div class="card">
+        <h2><span>⚔️ BU Bench V1 (2026) 同模型跨 Agent 架构对决</span><span style="font-size:12px;color:var(--accent);">统一底座 DeepSeek v4.1 · 同浏览器 · 同官方裁判</span></h2>
+        <div id="buDuelBox"></div>
+      </div>
+      <div class="card">
+        <h2><span>⚔️ REAL Bench v2 全量 111 题同模型架构对决</span><span style="font-size:12px;color:var(--accent);">统一底座 DeepSeek v4.1 · 100% 程序确定性判分</span></h2>
+        <div id="realDuelBox"></div>
+      </div>
+    </section>
+
     <section class="grid-2">
       <div class="card">
         <h2><span>实时官方 REAL v2 榜单同池对比（同 111 题）</span><span style="font-size:12px;color:var(--muted);">realevals.xyz Verified API</span></h2>
@@ -254,6 +268,7 @@
       DATA = await resp.json();
       renderHero();
       renderKPIs();
+      renderMultiAgentDuel();
       renderLeaderboard();
       renderSites();
       renderIterations();
@@ -264,6 +279,81 @@
       selectedTaskId = (firstVid || DATA.tasks[0] || {}).task_name || null;
       renderTaskList();
       if (selectedTaskId) renderStudio(selectedTaskId);
+    }
+
+    function renderMultiAgentDuel() {
+      const bu = (DATA.bu_multiagent || {}).arms || {};
+      const rh = DATA.real_head2head || {};
+      if (!Object.keys(bu).length && !Object.keys(rh).length) return;
+      document.getElementById("multiAgentSection").style.display = "grid";
+
+      const armLabels = [
+        ["bu101_rua_v5p_ds41_dev20", "MiniSkydive RUA v5+ (快慢双脑 · 我们)", "ours"],
+        ["ctrl102_bcode0120_ds41_dev20", "Official BrowserCode 0.1.20 (Code-Act 代码模式)", "control"],
+        ["ctrl101_bu0137_ds41_dev20", "Official Browser-Use 0.13.7 (单脑 DOM+Vision)", "control"],
+      ];
+      const presentArms = armLabels.filter(([k]) => bu[k]);
+      const cats = ["InteractionTests", "GAIA", "BrowseComp", "OM2W2", "WebBenchREAD"];
+      let buHtml = presentArms.map(([k, label, kind]) => {
+        const a = bu[k];
+        return `
+          <div class="bar-row ${kind}">
+            <div class="bar-label" title="${esc(label)}">${esc(label)}</div>
+            <div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, a.pass_rate_pct)}%"></div></div>
+            <div class="bar-pct">${a.pass_rate_pct.toFixed(1)}%</div>
+          </div>
+          <div style="font-size:11.5px;color:var(--muted);margin:-6px 0 10px 4px;">
+            得分 <strong>${a.passed}/${a.total}</strong> · 去公网 CAPTCHA 净通过率 <strong>${a.non_captcha_passed}/${a.non_captcha_total} (${a.non_captcha_pct}%)</strong> · 均步 <strong>${a.avg_steps}</strong>
+          </div>
+        `;
+      }).join("");
+
+      if (presentArms.length) {
+        buHtml += `<table class="iter-table" style="margin-top:10px;font-size:12px;">
+          <thead><tr><th>BU Bench V1 分项</th>${presentArms.map(([, l]) => `<th>${esc(l.split(" (")[0])}</th>`).join("")}</tr></thead>
+          <tbody>${cats.map(cat => `
+            <tr><td><strong>${esc(cat)}</strong></td>${presentArms.map(([k]) => {
+              const c = (bu[k].per_category || {})[cat] || {passed: 0, total: 4};
+              return `<td>${c.passed}/${c.total} (${Math.round(100*c.passed/Math.max(1,c.total))}%)</td>`;
+            }).join("")}</tr>
+          `).join("")}</tbody>
+        </table>
+        <div style="margin-top:10px;font-size:11.5px;color:var(--muted);">
+          外部公开 100 题坐标参考（云端反爬浏览器）：BrowserCode+Opus 4.8 <code>89.5%</code> · Cloud v4+Opus 4.8 <code>85.0%</code> · Claude Code+Agent-Browser+Opus 4.7 <code>77.0%</code> · Browser-Use+Opus 4.7 <code>74.0%</code> · Stagehand+Opus 4.7 <code>51.0%</code> · Browser-Use+DS-v4 <code>37.0%</code>
+        </div>`;
+      }
+      document.getElementById("buDuelBox").innerHTML = buHtml;
+
+      const s102 = rh.skydive_rua_v5p_ds41;
+      const s101 = rh.official_demo_ds41;
+      if (s102 && s101) {
+        const keySites = ["gomail", "opendining", "udriver", "gocalendar", "dashdish", "networkin", "omnizon", "topwork", "staynb", "marrisuite"];
+        document.getElementById("realDuelBox").innerHTML = `
+          <div class="bar-row ours">
+            <div class="bar-label">MiniSkydive RUA v5+ (DeepSeek v4.1)</div>
+            <div class="bar-track"><div class="bar-fill" style="width:${s102.pass_rate_pct}%"></div></div>
+            <div class="bar-pct">${s102.pass_rate_pct.toFixed(1)}%</div>
+          </div>
+          <div class="bar-row control">
+            <div class="bar-label">Official REAL DemoAgent (DeepSeek v4.1)</div>
+            <div class="bar-track"><div class="bar-fill" style="width:${s101.pass_rate_pct}%"></div></div>
+            <div class="bar-pct">${s101.pass_rate_pct.toFixed(1)}%</div>
+          </div>
+          <div style="font-size:12px;color:var(--muted);margin:6px 0 12px;">
+            同底座净胜 <strong style="color:#4ade80;">+11.7pp（76/111 vs 63/111，净赢 13 题全在未见 HeldOut-91！）</strong> · 全量耗时 <strong style="color:#38bdf8;">53 分钟 vs 154 分钟（提速 2.89×）</strong>
+          </div>
+          <table class="iter-table" style="font-size:12px;">
+            <thead><tr><th>商业站点</th><th>MiniSkydive RUA v5+</th><th>Official DemoAgent</th><th>纯架构增益</th></tr></thead>
+            <tbody>${keySites.map(site => {
+              const a = (s102.per_site || {})[site] || {passed:0,total:1};
+              const b = (s101.per_site || {})[site] || {passed:0,total:1};
+              const diff = a.passed - b.passed;
+              const dStr = diff > 0 ? `<span style="color:#4ade80;font-weight:700;">+${diff} (+${((diff/a.total)*100).toFixed(1)}pp)</span>` : diff < 0 ? `<span style="color:#fbbf24;">${diff}</span>` : "0";
+              return `<tr><td><strong>${esc(site)}</strong></td><td>${a.passed}/${a.total} (${(100*a.passed/a.total).toFixed(0)}%)</td><td>${b.passed}/${b.total} (${(100*b.passed/b.total).toFixed(0)}%)</td><td>${dStr}</td></tr>`;
+            }).join("")}</tbody>
+          </table>
+        `;
+      }
     }
 
     function renderHero() {
@@ -296,7 +386,7 @@
     function renderLeaderboard() {
       const rows = [...DATA.leaderboard].reverse();
       document.getElementById("leaderboardChart").innerHTML = rows.map(r => `
-        <div class="bar-row ${r.kind === "ours" ? "ours" : ""}">
+        <div class="bar-row ${r.kind === "ours" ? "ours" : r.kind === "control" ? "control" : ""}">
           <div class="bar-label" title="${esc(r.name)}">${esc(r.name)}</div>
           <div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, r.score)}%"></div></div>
           <div class="bar-pct">${r.score.toFixed(1)}%</div>

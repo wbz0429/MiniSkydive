@@ -1,3 +1,5 @@
 timestamp	exp_id	commit	split	passed	total	pass_rate_pct	avg_steps	wall_s	s1_model	s2_model	judge_model	captcha_tasks	judge_errors	status	notes
 2026-12-26 20:09:40	bu001_rua_v5_dev20	da3d3ef	dev20	9	20	45.0	28.05	2198	deepseek-v4-flash(low)	deepseek-v4-flash(high)	gpt-6.2-sol(medium)	9	0	DEV	RUA v5 (zero-trust S2 + crop-zoom + sandbox upload) ds-v4-flash S1 low/S2 high; first BU V1 dev20 run
 2026-12-27 00:44:50	bu101_rua_v5p_ds41_dev20	fdd5e2e	dev20	9	20	45.0	24.4	4012	deepseek-v4-1-flash-1214(low)	deepseek-v4-1-flash-1214(high)	gpt-6.2-sol(medium)	5	0	HEAD2HEAD_OURS	MiniSkydive RUA v5+ (12K token budget) on DeepSeek v4.1; sequential no-contention run
+2026-12-27 06:11:43	ctrl101_bu0137_ds41_dev20	acdfb6c	dev20	4	20	20.0	38.35	4446	browser-use-0.13.7:deepseek-v4-1-flash-1214	-	gpt-6.2-sol(medium)	7	0	CONTROL	Official browser-use 0.13.7 default Agent (16K budget, isolated subprocesses) + DeepSeek v4.1
+2026-12-27 17:27:46	ctrl102_bcode0120_ds41_dev20	acdfb6c	dev20	6	20	30.0	51.65	8778	bcode-0.1.20:deepseek-v4-1-flash-1214(medium)	-	gpt-6.2-sol(medium)	5	0	CONTROL_BCODE	Official BrowserCode 0.1.20 (Code-Act CDP coding agent) + DeepSeek v4.1

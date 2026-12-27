@@ -1,0 +1,696 @@
+{
+  "bu_bench_v1": {
+    "arms": {
+      "bu101_rua_v5p_ds41_dev20": {
+        "passed": 9,
+        "total": 20,
+        "pass_rate_pct": 45.0,
+        "avg_steps": 24.4,
+        "wall_s": 4012.4,
+        "captcha_tasks": 5,
+        "non_captcha_passed": 7,
+        "non_captcha_total": 15,
+        "non_captcha_pct": 46.7,
+        "per_category": {
+          "BrowseComp": {
+            "passed": 2,
+            "total": 4,
+            "unscored": 0
+          },
+          "GAIA": {
+            "passed": 2,
+            "total": 4,
+            "unscored": 0
+          },
+          "InteractionTests": {
+            "passed": 3,
+            "total": 4,
+            "unscored": 0
+          },
+          "OM2W2": {
+            "passed": 1,
+            "total": 4,
+            "unscored": 0
+          },
+          "WebBenchREAD": {
+            "passed": 1,
+            "total": 4,
+            "unscored": 0
+          }
+        }
+      },
+      "ctrl101_bu0137_ds41_dev20": {
+        "passed": 4,
+        "total": 20,
+        "pass_rate_pct": 20.0,
+        "avg_steps": 38.35,
+        "wall_s": 4446.2,
+        "captcha_tasks": 7,
+        "non_captcha_passed": 3,
+        "non_captcha_total": 13,
+        "non_captcha_pct": 23.1,
+        "per_category": {
+          "BrowseComp": {
+            "passed": 0,
+            "total": 4,
+            "unscored": 0
+          },
+          "GAIA": {
+            "passed": 1,
+            "total": 4,
+            "unscored": 0
+          },
+          "InteractionTests": {
+            "passed": 2,
+            "total": 4,
+            "unscored": 0
+          },
+          "OM2W2": {
+            "passed": 1,
+            "total": 4,
+            "unscored": 0
+          },
+          "WebBenchREAD": {
+            "passed": 0,
+            "total": 4,
+            "unscored": 0
+          }
+        }
+      },
+      "ctrl102_bcode0120_ds41_dev20": {
+        "passed": 6,
+        "total": 20,
+        "pass_rate_pct": 30.0,
+        "avg_steps": 51.65,
+        "wall_s": 8778.1,
+        "captcha_tasks": 5,
+        "non_captcha_passed": 4,
+        "non_captcha_total": 15,
+        "non_captcha_pct": 26.7,
+        "per_category": {
+          "BrowseComp": {
+            "passed": 2,
+            "total": 4,
+            "unscored": 0
+          },
+          "GAIA": {
+            "passed": 1,
+            "total": 4,
+            "unscored": 0
+          },
+          "InteractionTests": {
+            "passed": 1,
+            "total": 4,
+            "unscored": 0
+          },
+          "OM2W2": {
+            "passed": 2,
+            "total": 4,
+            "unscored": 0
+          },
+          "WebBenchREAD": {
+            "passed": 0,
+            "total": 4,
+            "unscored": 0
+          }
+        }
+      },
+      "bu001_rua_v5_dev20": {
+        "passed": 9,
+        "total": 20,
+        "pass_rate_pct": 45.0,
+        "avg_steps": 28.05,
+        "wall_s": 2198.0,
+        "captcha_tasks": 9,
+        "non_captcha_passed": 4,
+        "non_captcha_total": 11,
+        "non_captcha_pct": 36.4,
+        "per_category": {
+          "BrowseComp": {
+            "passed": 3,
+            "total": 4,
+            "unscored": 0
+          },
+          "GAIA": {
+            "passed": 1,
+            "total": 4,
+            "unscored": 0
+          },
+          "InteractionTests": {
+            "passed": 3,
+            "total": 4,
+            "unscored": 0
+          },
+          "OM2W2": {
+            "passed": 1,
+            "total": 4,
+            "unscored": 0
+          },
+          "WebBenchREAD": {
+            "passed": 1,
+            "total": 4,
+            "unscored": 0
+          }
+        }
+      }
+    },
+    "pairwise": {
+      "bu101_rua_v5p_ds41_dev20_vs_ctrl101_bu0137_ds41_dev20": {
+        "shared_tasks": 20,
+        "both_pass": [
+          "2c93f863(OM2W2)",
+          "45789896(InteractionTests)",
+          "efac7982(GAIA)",
+          "fe521e79(InteractionTests)"
+        ],
+        "only_primary_pass": [
+          "3a6c4eed(BrowseComp)",
+          "5ea33144(WebBenchREAD)",
+          "7d17ab49(InteractionTests)",
+          "a78f98be(BrowseComp)",
+          "e92e3e34(GAIA)"
+        ],
+        "only_other_pass": [],
+        "both_fail": [
+          "296beb37(InteractionTests)",
+          "39272ced(WebBenchREAD)",
+          "5a0c2db3(GAIA)",
+          "62ef9538(OM2W2)",
+          "762e9505(OM2W2)",
+          "9176d7a9(BrowseComp)",
+          "93ce5624(OM2W2)",
+          "a54df89d(WebBenchREAD)",
+          "cd01e2b6(GAIA)",
+          "d19f3978(WebBenchREAD)",
+          "fe7a02f0(BrowseComp)"
+        ]
+      },
+      "bu101_rua_v5p_ds41_dev20_vs_ctrl102_bcode0120_ds41_dev20": {
+        "shared_tasks": 20,
+        "both_pass": [
+          "2c93f863(OM2W2)",
+          "3a6c4eed(BrowseComp)",
+          "7d17ab49(InteractionTests)",
+          "efac7982(GAIA)"
+        ],
+        "only_primary_pass": [
+          "45789896(InteractionTests)",
+          "5ea33144(WebBenchREAD)",
+          "a78f98be(BrowseComp)",
+          "e92e3e34(GAIA)",
+          "fe521e79(InteractionTests)"
+        ],
+        "only_other_pass": [
+          "93ce5624(OM2W2)",
+          "fe7a02f0(BrowseComp)"
+        ],
+        "both_fail": [
+          "296beb37(InteractionTests)",
+          "39272ced(WebBenchREAD)",
+          "5a0c2db3(GAIA)",
+          "62ef9538(OM2W2)",
+          "762e9505(OM2W2)",
+          "9176d7a9(BrowseComp)",
+          "a54df89d(WebBenchREAD)",
+          "cd01e2b6(GAIA)",
+          "d19f3978(WebBenchREAD)"
+        ]
+      },
+      "bu101_rua_v5p_ds41_dev20_vs_bu001_rua_v5_dev20": {
+        "shared_tasks": 20,
+        "both_pass": [
+          "2c93f863(OM2W2)",
+          "45789896(InteractionTests)",
+          "5ea33144(WebBenchREAD)",
+          "7d17ab49(InteractionTests)",
+          "a78f98be(BrowseComp)",
+          "efac7982(GAIA)",
+          "fe521e79(InteractionTests)"
+        ],
+        "only_primary_pass": [
+          "3a6c4eed(BrowseComp)",
+          "e92e3e34(GAIA)"
+        ],
+        "only_other_pass": [
+          "9176d7a9(BrowseComp)",
+          "fe7a02f0(BrowseComp)"
+        ],
+        "both_fail": [
+          "296beb37(InteractionTests)",
+          "39272ced(WebBenchREAD)",
+          "5a0c2db3(GAIA)",
+          "62ef9538(OM2W2)",
+          "762e9505(OM2W2)",
+          "93ce5624(OM2W2)",
+          "a54df89d(WebBenchREAD)",
+          "cd01e2b6(GAIA)",
+          "d19f3978(WebBenchREAD)"
+        ]
+      }
+    }
+  },
+  "real_bench_v2": {
+    "arms": {
+      "exp102_full111_rua_v5p_ds41": {
+        "passed": 76,
+        "total": 111,
+        "pass_rate_pct": 68.47,
+        "clean_passed": 76,
+        "clean_total": 111,
+        "clean_pct": 68.5,
+        "avg_steps": 13.54,
+        "wall_s": 3204.2,
+        "per_site": {
+          "dashdish": {
+            "passed": 10,
+            "total": 11
+          },
+          "gocalendar": {
+            "passed": 5,
+            "total": 10
+          },
+          "gomail": {
+            "passed": 13,
+            "total": 21
+          },
+          "marrisuite": {
+            "passed": 1,
+            "total": 1
+          },
+          "networkin": {
+            "passed": 7,
+            "total": 10
+          },
+          "omnizon": {
+            "passed": 7,
+            "total": 10
+          },
+          "opendining": {
+            "passed": 11,
+            "total": 11
+          },
+          "staynb": {
+            "passed": 4,
+            "total": 11
+          },
+          "topwork": {
+            "passed": 4,
+            "total": 12
+          },
+          "udriver": {
+            "passed": 14,
+            "total": 14
+          }
+        }
+      },
+      "exp101_full111_official_demo_ds41": {
+        "passed": 63,
+        "total": 111,
+        "pass_rate_pct": 56.76,
+        "clean_passed": 63,
+        "clean_total": 111,
+        "clean_pct": 56.8,
+        "avg_steps": 15.03,
+        "wall_s": 9244.7,
+        "per_site": {
+          "dashdish": {
+            "passed": 11,
+            "total": 11
+          },
+          "gocalendar": {
+            "passed": 4,
+            "total": 10
+          },
+          "gomail": {
+            "passed": 4,
+            "total": 21
+          },
+          "marrisuite": {
+            "passed": 1,
+            "total": 1
+          },
+          "networkin": {
+            "passed": 7,
+            "total": 10
+          },
+          "omnizon": {
+            "passed": 8,
+            "total": 10
+          },
+          "opendining": {
+            "passed": 7,
+            "total": 11
+          },
+          "staynb": {
+            "passed": 4,
+            "total": 11
+          },
+          "topwork": {
+            "passed": 5,
+            "total": 12
+          },
+          "udriver": {
+            "passed": 12,
+            "total": 14
+          }
+        }
+      },
+      "exp006_full111_rua_v4": {
+        "passed": 79,
+        "total": 111,
+        "pass_rate_pct": 71.17,
+        "clean_passed": 79,
+        "clean_total": 110,
+        "clean_pct": 71.8,
+        "avg_steps": 12.59,
+        "wall_s": 1425.1,
+        "per_site": {
+          "dashdish": {
+            "passed": 10,
+            "total": 11
+          },
+          "gocalendar": {
+            "passed": 5,
+            "total": 10
+          },
+          "gomail": {
+            "passed": 15,
+            "total": 21
+          },
+          "marrisuite": {
+            "passed": 1,
+            "total": 1
+          },
+          "networkin": {
+            "passed": 8,
+            "total": 10
+          },
+          "omnizon": {
+            "passed": 8,
+            "total": 10
+          },
+          "opendining": {
+            "passed": 11,
+            "total": 11
+          },
+          "staynb": {
+            "passed": 3,
+            "total": 11
+          },
+          "topwork": {
+            "passed": 5,
+            "total": 12
+          },
+          "udriver": {
+            "passed": 13,
+            "total": 14
+          }
+        }
+      },
+      "exp008_full111_rua_v5": {
+        "passed": 75,
+        "total": 111,
+        "pass_rate_pct": 67.57,
+        "clean_passed": 75,
+        "clean_total": 109,
+        "clean_pct": 68.8,
+        "avg_steps": 12.54,
+        "wall_s": 6310.2,
+        "per_site": {
+          "dashdish": {
+            "passed": 10,
+            "total": 11
+          },
+          "gocalendar": {
+            "passed": 5,
+            "total": 10
+          },
+          "gomail": {
+            "passed": 13,
+            "total": 21
+          },
+          "marrisuite": {
+            "passed": 1,
+            "total": 1
+          },
+          "networkin": {
+            "passed": 7,
+            "total": 10
+          },
+          "omnizon": {
+            "passed": 7,
+            "total": 10
+          },
+          "opendining": {
+            "passed": 10,
+            "total": 11
+          },
+          "staynb": {
+            "passed": 4,
+            "total": 11
+          },
+          "topwork": {
+            "passed": 5,
+            "total": 12
+          },
+          "udriver": {
+            "passed": 13,
+            "total": 14
+          }
+        }
+      }
+    },
+    "pairwise": {
+      "exp102_full111_rua_v5p_ds41_vs_exp101_full111_official_demo_ds41": {
+        "shared_tasks": 111,
+        "both_pass_count": 57,
+        "only_primary_pass": [
+          "v2.gocalendar-16",
+          "v2.gomail-12",
+          "v2.gomail-13",
+          "v2.gomail-18",
+          "v2.gomail-20",
+          "v2.gomail-23",
+          "v2.gomail-24",
+          "v2.gomail-4",
+          "v2.gomail-8",
+          "v2.gomail-9",
+          "v2.opendining-12",
+          "v2.opendining-17",
+          "v2.opendining-2",
+          "v2.opendining-5",
+          "v2.staynb-6",
+          "v2.topwork-13",
+          "v2.topwork-9",
+          "v2.udriver-6",
+          "v2.udriver-9"
+        ],
+        "only_other_pass": [
+          "v2.dashdish-12",
+          "v2.omnizon-24",
+          "v2.staynb-15",
+          "v2.topwork-11",
+          "v2.topwork-12",
+          "v2.topwork-3"
+        ],
+        "both_fail_count": 29,
+        "per_site_head_to_head": {
+          "dashdish": {
+            "primary": 10,
+            "other": 11,
+            "total": 11
+          },
+          "gocalendar": {
+            "primary": 5,
+            "other": 4,
+            "total": 10
+          },
+          "gomail": {
+            "primary": 13,
+            "other": 4,
+            "total": 21
+          },
+          "marrisuite": {
+            "primary": 1,
+            "other": 1,
+            "total": 1
+          },
+          "networkin": {
+            "primary": 7,
+            "other": 7,
+            "total": 10
+          },
+          "omnizon": {
+            "primary": 7,
+            "other": 8,
+            "total": 10
+          },
+          "opendining": {
+            "primary": 11,
+            "other": 7,
+            "total": 11
+          },
+          "staynb": {
+            "primary": 4,
+            "other": 4,
+            "total": 11
+          },
+          "topwork": {
+            "primary": 4,
+            "other": 5,
+            "total": 12
+          },
+          "udriver": {
+            "primary": 14,
+            "other": 12,
+            "total": 14
+          }
+        }
+      },
+      "exp102_full111_rua_v5p_ds41_vs_exp006_full111_rua_v4": {
+        "shared_tasks": 111,
+        "both_pass_count": 72,
+        "only_primary_pass": [
+          "v2.gomail-24",
+          "v2.networkin-26",
+          "v2.staynb-6",
+          "v2.udriver-9"
+        ],
+        "only_other_pass": [
+          "v2.gomail-1",
+          "v2.gomail-11",
+          "v2.gomail-5",
+          "v2.networkin-10",
+          "v2.networkin-5",
+          "v2.omnizon-24",
+          "v2.topwork-3"
+        ],
+        "both_fail_count": 28,
+        "per_site_head_to_head": {
+          "dashdish": {
+            "primary": 10,
+            "other": 10,
+            "total": 11
+          },
+          "gocalendar": {
+            "primary": 5,
+            "other": 5,
+            "total": 10
+          },
+          "gomail": {
+            "primary": 13,
+            "other": 15,
+            "total": 21
+          },
+          "marrisuite": {
+            "primary": 1,
+            "other": 1,
+            "total": 1
+          },
+          "networkin": {
+            "primary": 7,
+            "other": 8,
+            "total": 10
+          },
+          "omnizon": {
+            "primary": 7,
+            "other": 8,
+            "total": 10
+          },
+          "opendining": {
+            "primary": 11,
+            "other": 11,
+            "total": 11
+          },
+          "staynb": {
+            "primary": 4,
+            "other": 3,
+            "total": 11
+          },
+          "topwork": {
+            "primary": 4,
+            "other": 5,
+            "total": 12
+          },
+          "udriver": {
+            "primary": 14,
+            "other": 13,
+            "total": 14
+          }
+        }
+      },
+      "exp102_full111_rua_v5p_ds41_vs_exp008_full111_rua_v5": {
+        "shared_tasks": 111,
+        "both_pass_count": 70,
+        "only_primary_pass": [
+          "v2.dashdish-8",
+          "v2.gomail-23",
+          "v2.opendining-1",
+          "v2.staynb-6",
+          "v2.topwork-13",
+          "v2.udriver-9"
+        ],
+        "only_other_pass": [
+          "v2.dashdish-12",
+          "v2.gomail-17",
+          "v2.staynb-15",
+          "v2.topwork-11",
+          "v2.topwork-12"
+        ],
+        "both_fail_count": 30,
+        "per_site_head_to_head": {
+          "dashdish": {
+            "primary": 10,
+            "other": 10,
+            "total": 11
+          },
+          "gocalendar": {
+            "primary": 5,
+            "other": 5,
+            "total": 10
+          },
+          "gomail": {
+            "primary": 13,
+            "other": 13,
+            "total": 21
+          },
+          "marrisuite": {
+            "primary": 1,
+            "other": 1,
+            "total": 1
+          },
+          "networkin": {
+            "primary": 7,
+            "other": 7,
+            "total": 10
+          },
+          "omnizon": {
+            "primary": 7,
+            "other": 7,
+            "total": 10
+          },
+          "opendining": {
+            "primary": 11,
+            "other": 10,
+            "total": 11
+          },
+          "staynb": {
+            "primary": 4,
+            "other": 4,
+            "total": 11
+          },
+          "topwork": {
+            "primary": 4,
+            "other": 5,
+            "total": 12
+          },
+          "udriver": {
+            "primary": 14,
+            "other": 13,
+            "total": 14
+          }
+        }
+      }
+    }
+  }
+}

@@ -549,6 +549,56 @@ def build_visualizer(
             per_site[t["site"]]["passed"] += 1
 
     leaderboard = list(PUBLISHED_LEADERBOARD)
+    # Include same-model DeepSeek v4.1 head-to-head arms if present
+    exp101_s = REAL_DIR / "logs" / "exp101_full111_official_demo_ds41" / "summary.json"
+    exp102_s = REAL_DIR / "logs" / "exp102_full111_rua_v5p_ds41" / "summary.json"
+    exp101_map: dict[str, bool] = {}
+    exp102_map: dict[str, bool] = {}
+    real_head2head: dict[str, Any] = {}
+    if exp101_s.is_file():
+        d101 = json.loads(exp101_s.read_text(encoding="utf-8"))
+        exp101_map = {r["task_name"]: bool(r.get("success")) for r in d101.get("records", [])}
+        leaderboard.append(
+            {
+                "name": "Official REAL DemoAgent + DeepSeek v4.1 (control)",
+                "score": round(float(d101.get("pass_rate_pct", 0.0)), 1),
+                "kind": "control",
+            }
+        )
+        real_head2head["official_demo_ds41"] = {
+            "passed": d101.get("passed", 0),
+            "total": d101.get("total", 111),
+            "pass_rate_pct": d101.get("pass_rate_pct", 0.0),
+            "avg_steps": d101.get("avg_steps", 0.0),
+            "wall_s": d101.get("wall_s", 0.0),
+            "per_site": d101.get("per_site", {}),
+        }
+    if exp102_s.is_file():
+        d102 = json.loads(exp102_s.read_text(encoding="utf-8"))
+        exp102_map = {r["task_name"]: bool(r.get("success")) for r in d102.get("records", [])}
+        if primary_exp_id != "exp102_full111_rua_v5p_ds41":
+            leaderboard.append(
+                {
+                    "name": "MiniSkydive RUA v5+ + DeepSeek v4.1 (exp102)",
+                    "score": round(float(d102.get("pass_rate_pct", 0.0)), 1),
+                    "kind": "ours",
+                }
+            )
+        real_head2head["skydive_rua_v5p_ds41"] = {
+            "passed": d102.get("passed", 0),
+            "total": d102.get("total", 111),
+            "pass_rate_pct": d102.get("pass_rate_pct", 0.0),
+            "avg_steps": d102.get("avg_steps", 0.0),
+            "wall_s": d102.get("wall_s", 0.0),
+            "per_site": d102.get("per_site", {}),
+        }
+
+    for t in tasks_out:
+        tn = t["task_name"]
+        if tn in exp101_map or tn in exp102_map:
+            t["ds41_demo_pass"] = exp101_map.get(tn)
+            t["ds41_ours_pass"] = exp102_map.get(tn)
+
     leaderboard.append(
         {
             "name": f"MiniSkydive RUA Browser-CUA ({summary['exp_id']})",
@@ -557,6 +607,33 @@ def build_visualizer(
         }
     )
     leaderboard.sort(key=lambda x: x["score"])
+
+    # Ingest aggregate BU Bench V1 multi-agent comparison (strictly aggregate metrics; ZERO decrypted task texts!)
+    bu_dir = REPO_ROOT / "autoresearch_bu"
+    bu_comp_file = bu_dir / "comparison_summary.json"
+    bu_multiagent: dict[str, Any] = {
+        "arms": {},
+        "official_100_reference": [
+            {"name": "BrowserCode + Claude Opus 4.7/4.8 (Cloud)", "score": 89.5, "paradigm": "Code-Act"},
+            {"name": "Browser-Use Cloud v4 + Opus 4.8 (Cloud)", "score": 85.0, "paradigm": "Cloud CUA"},
+            {"name": "Browser-Use Cloud v4 + GPT-6 Luna (Cloud)", "score": 78.0, "paradigm": "Cloud CUA"},
+            {"name": "Claude Code + Vercel Agent-Browser + Opus 4.7", "score": 77.0, "paradigm": "Coding Harness"},
+            {"name": "BrowserCode + DeepSeek v4 Flash (Stealth Cloud)", "score": 76.0, "paradigm": "Code-Act"},
+            {"name": "Browser-Use 0.13.7 + Claude Opus 4.7 (Cloud)", "score": 74.0, "paradigm": "Single-Brain DOM+Vision"},
+            {"name": "Claude Code + Browser-Harness + Opus 4.7", "score": 74.0, "paradigm": "Coding Harness"},
+            {"name": "Browser-Use 0.13.7 + GPT-5.5 (Cloud)", "score": 66.0, "paradigm": "Single-Brain DOM+Vision"},
+            {"name": "Browser-Use 0.13.7 + Gemini 3.5 Flash (Cloud)", "score": 65.0, "paradigm": "Single-Brain DOM+Vision"},
+            {"name": "Browserbase Stagehand + Claude Opus 4.7", "score": 51.0, "paradigm": "Single-Brain DOM+Vision"},
+            {"name": "Browser-Use 0.13.7 + Qwen 3.6 Plus (Cloud)", "score": 45.0, "paradigm": "Single-Brain DOM+Vision"},
+            {"name": "Browser-Use 0.13.7 + DeepSeek v4 Flash (Cloud)", "score": 37.0, "paradigm": "Single-Brain DOM+Vision"},
+        ],
+    }
+    if bu_comp_file.is_file():
+        try:
+            bc = json.loads(bu_comp_file.read_text(encoding="utf-8"))
+            bu_multiagent["arms"] = (bc.get("bu_bench_v1") or {}).get("arms") or {}
+        except Exception:
+            pass
 
     payload = {
         "generated_at": summary.get("commit", ""),
@@ -580,6 +657,8 @@ def build_visualizer(
             "heldout_pct": round(ho_pass / max(1, len(ho_tasks)) * 100.0, 1),
         },
         "leaderboard": leaderboard,
+        "real_head2head": real_head2head,
+        "bu_multiagent": bu_multiagent,
         "iterations": tsv_rows,
         "per_site": dict(sorted(per_site.items())),
         "extra_suites": extra_suites,
