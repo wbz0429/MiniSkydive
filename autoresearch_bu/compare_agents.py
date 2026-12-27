@@ -23,6 +23,7 @@ from typing import Any
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 BU_DIR = REPO_ROOT / "autoresearch_bu"
 REAL_DIR = REPO_ROOT / "autoresearch_real"
+WB_DIR = REPO_ROOT / "skydive_webbench"
 
 
 def _load_json(path: pathlib.Path) -> dict[str, Any] | None:
@@ -45,8 +46,11 @@ def analyze_bu_arms(exp_ids: list[str]) -> dict[str, Any]:
         for tid, r in recs.items():
             task_meta[tid] = r.get("category", "unknown")
         captcha_cnt = sum(1 for r in recs.values() if r.get("captcha_detected") or r.get("judge_captcha"))
+        judge_captcha_cnt = sum(1 for r in recs.values() if r.get("judge_captcha"))
         non_captcha = [r for r in recs.values() if not (r.get("captcha_detected") or r.get("judge_captcha")) and r.get("score") is not None]
         non_captcha_pass = sum(int(r["score"]) for r in non_captcha)
+        non_jcap = [r for r in recs.values() if not r.get("judge_captcha") and r.get("score") is not None]
+        non_jcap_pass = sum(int(r["score"]) for r in non_jcap)
         arms[eid] = {
             "summary": s,
             "records": recs,
@@ -56,11 +60,53 @@ def analyze_bu_arms(exp_ids: list[str]) -> dict[str, Any]:
             "avg_steps": s.get("avg_steps", 0.0),
             "wall_s": s.get("wall_s", 0.0),
             "captcha_tasks": captcha_cnt,
+            "judge_captcha_tasks": judge_captcha_cnt,
             "non_captcha_passed": non_captcha_pass,
             "non_captcha_total": len(non_captcha),
             "non_captcha_pct": round(100.0 * non_captcha_pass / max(1, len(non_captcha)), 1),
+            "non_judge_captcha_passed": non_jcap_pass,
+            "non_judge_captcha_total": len(non_jcap),
+            "non_judge_captcha_pct": round(100.0 * non_jcap_pass / max(1, len(non_jcap)), 1),
             "per_category": s.get("per_category", {}),
         }
+
+    # Synthesize disjoint full100 (dev20 + blind heldout80) for frozen RUA v6 when both exist
+    if "bu201_rua_v6_ds41_dev20" in arms and "bu202_rua_v6_ds41_heldout80" in arms:
+        r20 = arms["bu201_rua_v6_ds41_dev20"]["records"]
+        r80 = arms["bu202_rua_v6_ds41_heldout80"]["records"]
+        merged = {**r20, **r80}
+        if len(merged) == 100:
+            by_cat: dict[str, dict[str, int]] = defaultdict(lambda: {"passed": 0, "total": 0, "unscored": 0})
+            for rec in merged.values():
+                c = by_cat[rec.get("category", "unknown")]
+                c["total"] += 1
+                c["passed"] += int(rec.get("score") or 0)
+            passed_100 = sum(int(r.get("score") or 0) for r in merged.values())
+            cap_100 = sum(1 for r in merged.values() if r.get("captcha_detected") or r.get("judge_captcha"))
+            jcap_100 = sum(1 for r in merged.values() if r.get("judge_captcha"))
+            nc_100 = [r for r in merged.values() if not (r.get("captcha_detected") or r.get("judge_captcha"))]
+            njc_100 = [r for r in merged.values() if not r.get("judge_captcha")]
+            arms["bu_rua_v6_ds41_full100"] = {
+                "summary": {},
+                "records": merged,
+                "passed": passed_100,
+                "total": 100,
+                "pass_rate_pct": round(float(passed_100), 1),
+                "avg_steps": round(sum(float(r.get("steps") or 0) for r in merged.values()) / 100.0, 2),
+                "wall_s": round(
+                    float(arms["bu201_rua_v6_ds41_dev20"]["wall_s"]) + float(arms["bu202_rua_v6_ds41_heldout80"]["wall_s"]),
+                    1,
+                ),
+                "captcha_tasks": cap_100,
+                "judge_captcha_tasks": jcap_100,
+                "non_captcha_passed": sum(int(r.get("score") or 0) for r in nc_100),
+                "non_captcha_total": len(nc_100),
+                "non_captcha_pct": round(100.0 * sum(int(r.get("score") or 0) for r in nc_100) / max(1, len(nc_100)), 1),
+                "non_judge_captcha_passed": sum(int(r.get("score") or 0) for r in njc_100),
+                "non_judge_captcha_total": len(njc_100),
+                "non_judge_captcha_pct": round(100.0 * sum(int(r.get("score") or 0) for r in njc_100) / max(1, len(njc_100)), 1),
+                "per_category": dict(sorted(by_cat.items())),
+            }
 
     # Pairwise Venn against first arm (MiniSkydive)
     pairwise: dict[str, Any] = {}
@@ -147,12 +193,29 @@ def analyze_real_arms(exp_ids: list[str]) -> dict[str, Any]:
     return {"arms": {k: {kk: vv for kk, vv in v.items() if kk != "records"} for k, v in arms.items()}, "pairwise": pairwise}
 
 
+def load_webbench_tsv() -> list[dict[str, Any]]:
+    import csv
+
+    tsv = WB_DIR / "results.tsv"
+    if not tsv.is_file():
+        return []
+    with tsv.open("r", encoding="utf-8") as fh:
+        return list(csv.DictReader(fh, delimiter="\t"))
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Compare multi-agent BU Bench V1 & REAL Bench v2 runs")
+    ap = argparse.ArgumentParser(description="Compare multi-agent BU Bench V1, Skydive-WebBench & REAL Bench v2 runs")
     ap.add_argument(
         "--bu-exps",
         nargs="*",
-        default=["bu101_rua_v5p_ds41_dev20", "ctrl101_bu0137_ds41_dev20", "ctrl102_bcode0120_ds41_dev20", "bu001_rua_v5_dev20"],
+        default=[
+            "bu201_rua_v6_ds41_dev20",
+            "bu101_rua_v5p_ds41_dev20",
+            "ctrl102_bcode0120_ds41_dev20",
+            "ctrl101_bu0137_ds41_dev20",
+            "bu202_rua_v6_ds41_heldout80",
+            "bu001_rua_v5_dev20",
+        ],
     )
     ap.add_argument(
         "--real-exps",
@@ -163,6 +226,7 @@ def main() -> int:
     args = ap.parse_args()
 
     report = {
+        "skydive_webbench": load_webbench_tsv(),
         "bu_bench_v1": analyze_bu_arms(args.bu_exps),
         "real_bench_v2": analyze_real_arms(args.real_exps),
     }

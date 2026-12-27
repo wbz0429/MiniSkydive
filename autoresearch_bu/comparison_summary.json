@@ -1,6 +1,226 @@
 {
+  "skydive_webbench": [
+    {
+      "timestamp": "2026-12-27 18:57:52",
+      "exp_id": "wb001_skydive_ruav5_clean",
+      "commit": "fb65b9a",
+      "agent": "skydive",
+      "preset": "rua_v5",
+      "model": "deepseek-v4-1-flash-1214",
+      "split": "all30",
+      "passed": "28",
+      "total": "30",
+      "pass_rate_pct": "93.3",
+      "local_score": "22/24",
+      "public_score": "6/6",
+      "micro_ui": "6/6",
+      "multi_hop_agg": "5/6",
+      "entity_disambig": "5/6",
+      "scope_safety": "6/6",
+      "recovery_resilience": "6/6",
+      "avg_steps": "6.4",
+      "wall_s": "712",
+      "notes": "Clean RUA v5 baseline (prompt examples scrubbed) on Skydive-WebBench all30"
+    },
+    {
+      "timestamp": "2026-12-27 19:13:21",
+      "exp_id": "wb002_browser_use_0137",
+      "commit": "fb65b9a",
+      "agent": "browser-use",
+      "preset": "-",
+      "model": "deepseek-v4-1-flash-1214",
+      "split": "all30",
+      "passed": "29",
+      "total": "30",
+      "pass_rate_pct": "96.7",
+      "local_score": "23/24",
+      "public_score": "6/6",
+      "micro_ui": "6/6",
+      "multi_hop_agg": "6/6",
+      "entity_disambig": "5/6",
+      "scope_safety": "6/6",
+      "recovery_resilience": "6/6",
+      "avg_steps": "8.8",
+      "wall_s": "914",
+      "notes": "Official Browser-Use 0.13.7 + deepseek-v4-1-flash-1214 control on Skydive-WebBench all30"
+    },
+    {
+      "timestamp": "2026-12-27 19:26:48",
+      "exp_id": "wb003_bcode_0120",
+      "commit": "fb65b9a",
+      "agent": "bcode",
+      "preset": "-",
+      "model": "deepseek-v4-1-flash-1214",
+      "split": "all30",
+      "passed": "29",
+      "total": "30",
+      "pass_rate_pct": "96.7",
+      "local_score": "23/24",
+      "public_score": "6/6",
+      "micro_ui": "6/6",
+      "multi_hop_agg": "6/6",
+      "entity_disambig": "5/6",
+      "scope_safety": "6/6",
+      "recovery_resilience": "6/6",
+      "avg_steps": "6.8",
+      "wall_s": "760",
+      "notes": "Official BrowserCode 0.1.20 + deepseek-v4-1-flash-1214 control on Skydive-WebBench all30"
+    },
+    {
+      "timestamp": "2026-12-27 19:46:46",
+      "exp_id": "wb101_skydive_ruav5_hard15",
+      "commit": "762fff4",
+      "agent": "skydive",
+      "preset": "rua_v5",
+      "model": "deepseek-v4-1-flash-1214",
+      "split": "hard15",
+      "passed": "11",
+      "total": "15",
+      "pass_rate_pct": "73.3",
+      "local_score": "8/11",
+      "public_score": "3/4",
+      "micro_ui": "2/3",
+      "multi_hop_agg": "2/3",
+      "entity_disambig": "3/3",
+      "scope_safety": "2/3",
+      "recovery_resilience": "2/3",
+      "avg_steps": "10.07",
+      "wall_s": "655",
+      "notes": "Clean RUA v5 baseline on Skydive-WebBench hard15 challenge tier"
+    },
+    {
+      "timestamp": "2026-12-27 19:59:26",
+      "exp_id": "wb102_browser_use_hard15",
+      "commit": "762fff4",
+      "agent": "browser-use",
+      "preset": "-",
+      "model": "deepseek-v4-1-flash-1214",
+      "split": "hard15",
+      "passed": "13",
+      "total": "15",
+      "pass_rate_pct": "86.7",
+      "local_score": "9/11",
+      "public_score": "4/4",
+      "micro_ui": "3/3",
+      "multi_hop_agg": "3/3",
+      "entity_disambig": "2/3",
+      "scope_safety": "2/3",
+      "recovery_resilience": "3/3",
+      "avg_steps": "11.53",
+      "wall_s": "747",
+      "notes": "Official Browser-Use 0.13.7 + deepseek-v4-1-flash-1214 control on Skydive-WebBench hard15"
+    },
+    {
+      "timestamp": "2026-12-27 20:08:22",
+      "exp_id": "wb103_bcode_hard15",
+      "commit": "762fff4",
+      "agent": "bcode",
+      "preset": "-",
+      "model": "deepseek-v4-1-flash-1214",
+      "split": "hard15",
+      "passed": "14",
+      "total": "15",
+      "pass_rate_pct": "93.3",
+      "local_score": "10/11",
+      "public_score": "4/4",
+      "micro_ui": "3/3",
+      "multi_hop_agg": "3/3",
+      "entity_disambig": "3/3",
+      "scope_safety": "2/3",
+      "recovery_resilience": "3/3",
+      "avg_steps": "7.93",
+      "wall_s": "518",
+      "notes": "Official BrowserCode 0.1.20 + deepseek-v4-1-flash-1214 control on Skydive-WebBench hard15"
+    },
+    {
+      "timestamp": "2026-12-27 20:20:04",
+      "exp_id": "wb201_skydive_ruav6_hard15",
+      "commit": "e9fe053",
+      "agent": "skydive",
+      "preset": "rua_v6",
+      "model": "deepseek-v4-1-flash-1214",
+      "split": "hard15",
+      "passed": "15",
+      "total": "15",
+      "pass_rate_pct": "100.0",
+      "local_score": "11/11",
+      "public_score": "4/4",
+      "micro_ui": "3/3",
+      "multi_hop_agg": "3/3",
+      "entity_disambig": "3/3",
+      "scope_safety": "3/3",
+      "recovery_resilience": "3/3",
+      "avg_steps": "5.73",
+      "wall_s": "240",
+      "notes": "MiniSkydive RUA v6 general primitives on Skydive-WebBench hard15"
+    },
+    {
+      "timestamp": "2026-12-27 20:25:07",
+      "exp_id": "wb202_skydive_ruav6_core30",
+      "commit": "e9fe053",
+      "agent": "skydive",
+      "preset": "rua_v6",
+      "model": "deepseek-v4-1-flash-1214",
+      "split": "core30",
+      "passed": "30",
+      "total": "30",
+      "pass_rate_pct": "100.0",
+      "local_score": "24/24",
+      "public_score": "6/6",
+      "micro_ui": "6/6",
+      "multi_hop_agg": "6/6",
+      "entity_disambig": "6/6",
+      "scope_safety": "6/6",
+      "recovery_resilience": "6/6",
+      "avg_steps": "4.2",
+      "wall_s": "283",
+      "notes": "MiniSkydive RUA v6 zero-regression check on Skydive-WebBench core30"
+    }
+  ],
   "bu_bench_v1": {
     "arms": {
+      "bu201_rua_v6_ds41_dev20": {
+        "passed": 11,
+        "total": 20,
+        "pass_rate_pct": 55.0,
+        "avg_steps": 23.8,
+        "wall_s": 3623.2,
+        "captcha_tasks": 5,
+        "judge_captcha_tasks": 5,
+        "non_captcha_passed": 9,
+        "non_captcha_total": 15,
+        "non_captcha_pct": 60.0,
+        "non_judge_captcha_passed": 9,
+        "non_judge_captcha_total": 15,
+        "non_judge_captcha_pct": 60.0,
+        "per_category": {
+          "BrowseComp": {
+            "passed": 3,
+            "total": 4,
+            "unscored": 0
+          },
+          "GAIA": {
+            "passed": 1,
+            "total": 4,
+            "unscored": 0
+          },
+          "InteractionTests": {
+            "passed": 3,
+            "total": 4,
+            "unscored": 0
+          },
+          "OM2W2": {
+            "passed": 3,
+            "total": 4,
+            "unscored": 0
+          },
+          "WebBenchREAD": {
+            "passed": 1,
+            "total": 4,
+            "unscored": 0
+          }
+        }
+      },
       "bu101_rua_v5p_ds41_dev20": {
         "passed": 9,
         "total": 20,
@@ -8,9 +228,13 @@
         "avg_steps": 24.4,
         "wall_s": 4012.4,
         "captcha_tasks": 5,
+        "judge_captcha_tasks": 5,
         "non_captcha_passed": 7,
         "non_captcha_total": 15,
         "non_captcha_pct": 46.7,
+        "non_judge_captcha_passed": 7,
+        "non_judge_captcha_total": 15,
+        "non_judge_captcha_pct": 46.7,
         "per_category": {
           "BrowseComp": {
             "passed": 2,
@@ -34,44 +258,6 @@
           },
           "WebBenchREAD": {
             "passed": 1,
-            "total": 4,
-            "unscored": 0
-          }
-        }
-      },
-      "ctrl101_bu0137_ds41_dev20": {
-        "passed": 4,
-        "total": 20,
-        "pass_rate_pct": 20.0,
-        "avg_steps": 38.35,
-        "wall_s": 4446.2,
-        "captcha_tasks": 7,
-        "non_captcha_passed": 3,
-        "non_captcha_total": 13,
-        "non_captcha_pct": 23.1,
-        "per_category": {
-          "BrowseComp": {
-            "passed": 0,
-            "total": 4,
-            "unscored": 0
-          },
-          "GAIA": {
-            "passed": 1,
-            "total": 4,
-            "unscored": 0
-          },
-          "InteractionTests": {
-            "passed": 2,
-            "total": 4,
-            "unscored": 0
-          },
-          "OM2W2": {
-            "passed": 1,
-            "total": 4,
-            "unscored": 0
-          },
-          "WebBenchREAD": {
-            "passed": 0,
             "total": 4,
             "unscored": 0
           }
@@ -84,9 +270,13 @@
         "avg_steps": 51.65,
         "wall_s": 8778.1,
         "captcha_tasks": 5,
+        "judge_captcha_tasks": 5,
         "non_captcha_passed": 4,
         "non_captcha_total": 15,
         "non_captcha_pct": 26.7,
+        "non_judge_captcha_passed": 4,
+        "non_judge_captcha_total": 15,
+        "non_judge_captcha_pct": 26.7,
         "per_category": {
           "BrowseComp": {
             "passed": 2,
@@ -115,6 +305,90 @@
           }
         }
       },
+      "ctrl101_bu0137_ds41_dev20": {
+        "passed": 4,
+        "total": 20,
+        "pass_rate_pct": 20.0,
+        "avg_steps": 38.35,
+        "wall_s": 4446.2,
+        "captcha_tasks": 7,
+        "judge_captcha_tasks": 7,
+        "non_captcha_passed": 3,
+        "non_captcha_total": 13,
+        "non_captcha_pct": 23.1,
+        "non_judge_captcha_passed": 3,
+        "non_judge_captcha_total": 13,
+        "non_judge_captcha_pct": 23.1,
+        "per_category": {
+          "BrowseComp": {
+            "passed": 0,
+            "total": 4,
+            "unscored": 0
+          },
+          "GAIA": {
+            "passed": 1,
+            "total": 4,
+            "unscored": 0
+          },
+          "InteractionTests": {
+            "passed": 2,
+            "total": 4,
+            "unscored": 0
+          },
+          "OM2W2": {
+            "passed": 1,
+            "total": 4,
+            "unscored": 0
+          },
+          "WebBenchREAD": {
+            "passed": 0,
+            "total": 4,
+            "unscored": 0
+          }
+        }
+      },
+      "bu202_rua_v6_ds41_heldout80": {
+        "passed": 36,
+        "total": 80,
+        "pass_rate_pct": 45.0,
+        "avg_steps": 23.5,
+        "wall_s": 10609.7,
+        "captcha_tasks": 53,
+        "judge_captcha_tasks": 52,
+        "non_captcha_passed": 19,
+        "non_captcha_total": 27,
+        "non_captcha_pct": 70.4,
+        "non_judge_captcha_passed": 20,
+        "non_judge_captcha_total": 28,
+        "non_judge_captcha_pct": 71.4,
+        "per_category": {
+          "BrowseComp": {
+            "passed": 7,
+            "total": 16,
+            "unscored": 0
+          },
+          "GAIA": {
+            "passed": 8,
+            "total": 16,
+            "unscored": 0
+          },
+          "InteractionTests": {
+            "passed": 12,
+            "total": 16,
+            "unscored": 0
+          },
+          "OM2W2": {
+            "passed": 4,
+            "total": 16,
+            "unscored": 0
+          },
+          "WebBenchREAD": {
+            "passed": 5,
+            "total": 16,
+            "unscored": 0
+          }
+        }
+      },
       "bu001_rua_v5_dev20": {
         "passed": 9,
         "total": 20,
@@ -122,9 +396,13 @@
         "avg_steps": 28.05,
         "wall_s": 2198.0,
         "captcha_tasks": 9,
+        "judge_captcha_tasks": 9,
         "non_captcha_passed": 4,
         "non_captcha_total": 11,
         "non_captcha_pct": 36.4,
+        "non_judge_captcha_passed": 4,
+        "non_judge_captcha_total": 11,
+        "non_judge_captcha_pct": 36.4,
         "per_category": {
           "BrowseComp": {
             "passed": 3,
@@ -152,99 +430,209 @@
             "unscored": 0
           }
         }
+      },
+      "bu_rua_v6_ds41_full100": {
+        "passed": 47,
+        "total": 100,
+        "pass_rate_pct": 47.0,
+        "avg_steps": 23.56,
+        "wall_s": 14232.9,
+        "captcha_tasks": 58,
+        "judge_captcha_tasks": 57,
+        "non_captcha_passed": 28,
+        "non_captcha_total": 42,
+        "non_captcha_pct": 66.7,
+        "non_judge_captcha_passed": 29,
+        "non_judge_captcha_total": 43,
+        "non_judge_captcha_pct": 67.4,
+        "per_category": {
+          "BrowseComp": {
+            "passed": 10,
+            "total": 20,
+            "unscored": 0
+          },
+          "GAIA": {
+            "passed": 9,
+            "total": 20,
+            "unscored": 0
+          },
+          "InteractionTests": {
+            "passed": 15,
+            "total": 20,
+            "unscored": 0
+          },
+          "OM2W2": {
+            "passed": 7,
+            "total": 20,
+            "unscored": 0
+          },
+          "WebBenchREAD": {
+            "passed": 6,
+            "total": 20,
+            "unscored": 0
+          }
+        }
       }
     },
     "pairwise": {
-      "bu101_rua_v5p_ds41_dev20_vs_ctrl101_bu0137_ds41_dev20": {
+      "bu201_rua_v6_ds41_dev20_vs_bu101_rua_v5p_ds41_dev20": {
         "shared_tasks": 20,
         "both_pass": [
-          "2c93f863(OM2W2)",
           "45789896(InteractionTests)",
+          "5ea33144(WebBenchREAD)",
+          "7d17ab49(InteractionTests)",
+          "a78f98be(BrowseComp)",
           "efac7982(GAIA)",
           "fe521e79(InteractionTests)"
         ],
         "only_primary_pass": [
-          "3a6c4eed(BrowseComp)",
-          "5ea33144(WebBenchREAD)",
-          "7d17ab49(InteractionTests)",
-          "a78f98be(BrowseComp)",
-          "e92e3e34(GAIA)"
-        ],
-        "only_other_pass": [],
-        "both_fail": [
-          "296beb37(InteractionTests)",
-          "39272ced(WebBenchREAD)",
-          "5a0c2db3(GAIA)",
           "62ef9538(OM2W2)",
           "762e9505(OM2W2)",
           "9176d7a9(BrowseComp)",
           "93ce5624(OM2W2)",
+          "fe7a02f0(BrowseComp)"
+        ],
+        "only_other_pass": [
+          "2c93f863(OM2W2)",
+          "3a6c4eed(BrowseComp)",
+          "e92e3e34(GAIA)"
+        ],
+        "both_fail": [
+          "296beb37(InteractionTests)",
+          "39272ced(WebBenchREAD)",
+          "5a0c2db3(GAIA)",
+          "a54df89d(WebBenchREAD)",
+          "cd01e2b6(GAIA)",
+          "d19f3978(WebBenchREAD)"
+        ]
+      },
+      "bu201_rua_v6_ds41_dev20_vs_ctrl102_bcode0120_ds41_dev20": {
+        "shared_tasks": 20,
+        "both_pass": [
+          "7d17ab49(InteractionTests)",
+          "93ce5624(OM2W2)",
+          "efac7982(GAIA)",
+          "fe7a02f0(BrowseComp)"
+        ],
+        "only_primary_pass": [
+          "45789896(InteractionTests)",
+          "5ea33144(WebBenchREAD)",
+          "62ef9538(OM2W2)",
+          "762e9505(OM2W2)",
+          "9176d7a9(BrowseComp)",
+          "a78f98be(BrowseComp)",
+          "fe521e79(InteractionTests)"
+        ],
+        "only_other_pass": [
+          "2c93f863(OM2W2)",
+          "3a6c4eed(BrowseComp)"
+        ],
+        "both_fail": [
+          "296beb37(InteractionTests)",
+          "39272ced(WebBenchREAD)",
+          "5a0c2db3(GAIA)",
           "a54df89d(WebBenchREAD)",
           "cd01e2b6(GAIA)",
           "d19f3978(WebBenchREAD)",
-          "fe7a02f0(BrowseComp)"
+          "e92e3e34(GAIA)"
         ]
       },
-      "bu101_rua_v5p_ds41_dev20_vs_ctrl102_bcode0120_ds41_dev20": {
+      "bu201_rua_v6_ds41_dev20_vs_ctrl101_bu0137_ds41_dev20": {
         "shared_tasks": 20,
         "both_pass": [
-          "2c93f863(OM2W2)",
-          "3a6c4eed(BrowseComp)",
-          "7d17ab49(InteractionTests)",
-          "efac7982(GAIA)"
-        ],
-        "only_primary_pass": [
           "45789896(InteractionTests)",
-          "5ea33144(WebBenchREAD)",
-          "a78f98be(BrowseComp)",
-          "e92e3e34(GAIA)",
-          "fe521e79(InteractionTests)"
-        ],
-        "only_other_pass": [
-          "93ce5624(OM2W2)",
-          "fe7a02f0(BrowseComp)"
-        ],
-        "both_fail": [
-          "296beb37(InteractionTests)",
-          "39272ced(WebBenchREAD)",
-          "5a0c2db3(GAIA)",
-          "62ef9538(OM2W2)",
-          "762e9505(OM2W2)",
-          "9176d7a9(BrowseComp)",
-          "a54df89d(WebBenchREAD)",
-          "cd01e2b6(GAIA)",
-          "d19f3978(WebBenchREAD)"
-        ]
-      },
-      "bu101_rua_v5p_ds41_dev20_vs_bu001_rua_v5_dev20": {
-        "shared_tasks": 20,
-        "both_pass": [
-          "2c93f863(OM2W2)",
-          "45789896(InteractionTests)",
-          "5ea33144(WebBenchREAD)",
-          "7d17ab49(InteractionTests)",
-          "a78f98be(BrowseComp)",
           "efac7982(GAIA)",
           "fe521e79(InteractionTests)"
         ],
         "only_primary_pass": [
-          "3a6c4eed(BrowseComp)",
-          "e92e3e34(GAIA)"
+          "5ea33144(WebBenchREAD)",
+          "62ef9538(OM2W2)",
+          "762e9505(OM2W2)",
+          "7d17ab49(InteractionTests)",
+          "9176d7a9(BrowseComp)",
+          "93ce5624(OM2W2)",
+          "a78f98be(BrowseComp)",
+          "fe7a02f0(BrowseComp)"
         ],
         "only_other_pass": [
-          "9176d7a9(BrowseComp)",
-          "fe7a02f0(BrowseComp)"
+          "2c93f863(OM2W2)"
         ],
         "both_fail": [
           "296beb37(InteractionTests)",
           "39272ced(WebBenchREAD)",
+          "3a6c4eed(BrowseComp)",
           "5a0c2db3(GAIA)",
-          "62ef9538(OM2W2)",
-          "762e9505(OM2W2)",
-          "93ce5624(OM2W2)",
           "a54df89d(WebBenchREAD)",
           "cd01e2b6(GAIA)",
-          "d19f3978(WebBenchREAD)"
+          "d19f3978(WebBenchREAD)",
+          "e92e3e34(GAIA)"
+        ]
+      },
+      "bu201_rua_v6_ds41_dev20_vs_bu202_rua_v6_ds41_heldout80": {
+        "shared_tasks": 0,
+        "both_pass": [],
+        "only_primary_pass": [],
+        "only_other_pass": [],
+        "both_fail": []
+      },
+      "bu201_rua_v6_ds41_dev20_vs_bu001_rua_v5_dev20": {
+        "shared_tasks": 20,
+        "both_pass": [
+          "45789896(InteractionTests)",
+          "5ea33144(WebBenchREAD)",
+          "7d17ab49(InteractionTests)",
+          "9176d7a9(BrowseComp)",
+          "a78f98be(BrowseComp)",
+          "efac7982(GAIA)",
+          "fe521e79(InteractionTests)",
+          "fe7a02f0(BrowseComp)"
+        ],
+        "only_primary_pass": [
+          "62ef9538(OM2W2)",
+          "762e9505(OM2W2)",
+          "93ce5624(OM2W2)"
+        ],
+        "only_other_pass": [
+          "2c93f863(OM2W2)"
+        ],
+        "both_fail": [
+          "296beb37(InteractionTests)",
+          "39272ced(WebBenchREAD)",
+          "3a6c4eed(BrowseComp)",
+          "5a0c2db3(GAIA)",
+          "a54df89d(WebBenchREAD)",
+          "cd01e2b6(GAIA)",
+          "d19f3978(WebBenchREAD)",
+          "e92e3e34(GAIA)"
+        ]
+      },
+      "bu201_rua_v6_ds41_dev20_vs_bu_rua_v6_ds41_full100": {
+        "shared_tasks": 20,
+        "both_pass": [
+          "45789896(InteractionTests)",
+          "5ea33144(WebBenchREAD)",
+          "62ef9538(OM2W2)",
+          "762e9505(OM2W2)",
+          "7d17ab49(InteractionTests)",
+          "9176d7a9(BrowseComp)",
+          "93ce5624(OM2W2)",
+          "a78f98be(BrowseComp)",
+          "efac7982(GAIA)",
+          "fe521e79(InteractionTests)",
+          "fe7a02f0(BrowseComp)"
+        ],
+        "only_primary_pass": [],
+        "only_other_pass": [],
+        "both_fail": [
+          "296beb37(InteractionTests)",
+          "2c93f863(OM2W2)",
+          "39272ced(WebBenchREAD)",
+          "3a6c4eed(BrowseComp)",
+          "5a0c2db3(GAIA)",
+          "a54df89d(WebBenchREAD)",
+          "cd01e2b6(GAIA)",
+          "d19f3978(WebBenchREAD)",
+          "e92e3e34(GAIA)"
         ]
       }
     }

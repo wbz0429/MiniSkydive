@@ -632,6 +632,7 @@ def build_visualizer(
         try:
             bc = json.loads(bu_comp_file.read_text(encoding="utf-8"))
             bu_multiagent["arms"] = (bc.get("bu_bench_v1") or {}).get("arms") or {}
+            bu_multiagent["skydive_webbench"] = bc.get("skydive_webbench") or []
         except Exception:
             pass
 

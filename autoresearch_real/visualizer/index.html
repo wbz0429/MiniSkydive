@@ -288,9 +288,12 @@
       document.getElementById("multiAgentSection").style.display = "grid";
 
       const armLabels = [
-        ["bu101_rua_v5p_ds41_dev20", "MiniSkydive RUA v5+ (快慢双脑 · 我们)", "ours"],
-        ["ctrl102_bcode0120_ds41_dev20", "Official BrowserCode 0.1.20 (Code-Act 代码模式)", "control"],
-        ["ctrl101_bu0137_ds41_dev20", "Official Browser-Use 0.13.7 (单脑 DOM+Vision)", "control"],
+        ["bu201_rua_v6_ds41_dev20", "MiniSkydive RUA v6 (冻结版 · dev20)", "ours"],
+        ["bu_rua_v6_ds41_full100", "MiniSkydive RUA v6 (全量 Full-100 · 含80题纯盲测)", "ours"],
+        ["bu202_rua_v6_ds41_heldout80", "MiniSkydive RUA v6 (未见 HeldOut-80 纯盲测)", "ours"],
+        ["bu101_rua_v5p_ds41_dev20", "MiniSkydive RUA v5+ (优化前基线 · dev20)", "ours"],
+        ["ctrl102_bcode0120_ds41_dev20", "Official BrowserCode 0.1.20 (Code-Act · dev20)", "control"],
+        ["ctrl101_bu0137_ds41_dev20", "Official Browser-Use 0.13.7 (单脑 Action · dev20)", "control"],
       ];
       const presentArms = armLabels.filter(([k]) => bu[k]);
       const cats = ["InteractionTests", "GAIA", "BrowseComp", "OM2W2", "WebBenchREAD"];
