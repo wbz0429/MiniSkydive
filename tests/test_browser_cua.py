@@ -578,6 +578,7 @@ def test_rua_v6_safe_calc_and_evidence_ledger() -> None:
     # Multi-page Evidence Ledger feeds prior page DOM snapshots & verified calculations to BOTH S1 and S2 Verifier
     s1 = _FakeLLMClient(
         [
+            json.dumps({"thought": "drag", "memory": "p1", "next_goal": "drag", "action": "mouse_drag(10, 20, 300, 20)"}),
             json.dumps({"thought": "read p1", "memory": "p1", "next_goal": "go p2", "action": "click('2')"}),
             json.dumps({"thought": "calc sum", "memory": "p1+p2", "next_goal": "calc", "action": "run_calc('120 + 380')"}),
             json.dumps({"thought": "done", "memory": "500", "next_goal": "finish", "action": "send_msg_to_user('Total is 500')"}),
@@ -614,6 +615,8 @@ def test_rua_v6_safe_calc_and_evidence_ledger() -> None:
         "url": "https://app.example/ledger?page=2",
         "axtree_txt": "RootWebArea 'Ledger P2'\n StaticText 'INV-2: 380'",
     }
+    act_drag, _ = agent.act(obs1)
+    assert act_drag == "mouse_drag_and_drop(10, 20, 300, 20)"
     act1, _ = agent.act(obs1)
     assert act1 == "click('2')"
     # Non-live BrowserGym run_calc remaps outward action to noop(100) while recording exact calculation in ledger

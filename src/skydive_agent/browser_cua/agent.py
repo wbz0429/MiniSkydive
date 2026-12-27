@@ -866,8 +866,8 @@ Return STRICT JSON ONLY:
         action = turn.action
         s2_verdict = ""
 
-        # Support run_calc(...) natively inside non-live BrowserGym harnesses (e.g. REAL Bench)
-        if not self.cfg.live_web_mode and "run_calc(" in action:
+        # Support run_calc(...) and mouse_drag(...) natively inside non-live BrowserGym harnesses (e.g. REAL Bench)
+        if not self.cfg.live_web_mode and ("run_calc(" in action or "mouse_drag(" in action):
             remapped_lines: list[str] = []
             for sub_act in [c.strip() for c in action.splitlines() if c.strip()]:
                 if sub_act.startswith("run_calc("):
@@ -883,6 +883,8 @@ Return STRICT JSON ONLY:
                                 self.calc_ledger.append(entry)
                     except Exception as calc_exc:
                         self.calc_ledger.append(f"[CALC ERROR] {sub_act}: {calc_exc}")
+                elif sub_act.startswith("mouse_drag("):
+                    remapped_lines.append("mouse_drag_and_drop(" + sub_act[len("mouse_drag(") :])
                 else:
                     remapped_lines.append(sub_act)
             action = "\n".join(remapped_lines) if remapped_lines else "noop(100)"
