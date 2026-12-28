@@ -28,6 +28,7 @@ ALLOWED_ACTIONS = frozenset(
         "mouse_click",
         "mouse_dblclick",
         "mouse_drag",
+        "mouse_stroke",
         "mouse_drag_and_drop",
         "mouse_upload_file",
         "keyboard_down",
@@ -176,7 +177,7 @@ def sanitize_browsergym_action(
     action_str: str,
     *,
     allow_multiaction: bool = False,
-    max_actions: int = 3,
+    max_actions: int = 5,
 ) -> str:
     """Fix common VLM syntax glitches so BrowserGym's AST parser accepts the action cleanly."""
     s = _replace_smart_quotes((action_str or "").strip())

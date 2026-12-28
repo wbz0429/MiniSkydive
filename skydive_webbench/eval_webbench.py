@@ -45,7 +45,8 @@ from skydive_agent.browser_cua.live_browser import (  # noqa: E402
 )
 from skydive_agent.browser_cua.llm_bridge import load_maas_credentials  # noqa: E402
 from skydive_webbench.server import WebBenchServer  # noqa: E402
-from skydive_webbench.tasks import AXES, TASKS, TaskSpec, verify_task  # noqa: E402
+from skydive_webbench.studio_tier import STUDIO_TASKS  # noqa: E402
+from skydive_webbench.tasks import ALL_TASKS, AXES, TASKS, TaskSpec, verify_task  # noqa: E402
 
 DEFAULT_BCODE_BIN = str(pathlib.Path.home() / ".bcode" / "bin" / "bcode")
 
@@ -89,17 +90,21 @@ def _opaque_sid(exp_id: str, task_id: str) -> str:
 
 
 def resolve_split(split: str) -> list[TaskSpec]:
-    by_id = {t.task_id: t for t in TASKS}
+    by_id = {t.task_id: t for t in ALL_TASKS}
     if split in ("all30", "core30"):
         return [t for t in TASKS if t.tier == "core"]
     if split == "hard15":
         return [t for t in TASKS if t.tier == "hard"]
     if split == "expert15":
         return [t for t in TASKS if t.tier == "expert"]
+    if split == "studio6":
+        return list(STUDIO_TASKS)
     if split == "all45":
         return [t for t in TASKS if t.tier in ("core", "hard")]
     if split == "all60":
         return list(TASKS)
+    if split == "all66":
+        return list(ALL_TASKS)
     if split == "local24":
         return [t for t in TASKS if t.tier == "core" and t.env_kind == "local"]
     if split == "public6":
@@ -164,15 +169,17 @@ def build_skydive_cfg(args: argparse.Namespace, max_steps: int) -> BrowserCUACon
     )
     if args.preset == "rua_v4":
         return BrowserCUAConfig(**v4, **common)
-    if args.preset in ("rua_v5", "rua_v6", "rua_v7"):
+    if args.preset in ("rua_v5", "rua_v6", "rua_v7", "rua_v8"):
         extra: dict[str, Any] = dict(use_zero_trust_verifier=True, use_crop_zoom_recovery=True)
-        if args.preset in ("rua_v6", "rua_v7"):
+        if args.preset in ("rua_v6", "rua_v7", "rua_v8"):
             extra["use_evidence_ledger"] = True
             extra["use_calc_and_find_tools"] = True
-        if args.preset == "rua_v7":
+        if args.preset in ("rua_v7", "rua_v8"):
             extra["use_spa_view_ledger"] = True
             extra["use_modal_safe_multiaction"] = True
             extra["use_final_step_terminal_guard"] = True
+        if args.preset == "rua_v8":
+            extra["use_canvas_som_ruler"] = True
         return BrowserCUAConfig(**v4, **extra, **common)
     raise ValueError(f"Unknown preset: {args.preset}")
 
@@ -201,10 +208,17 @@ def _run_skydive_one(
     step_cap = args.max_steps if args.max_steps > 0 else task.max_steps
     cfg = build_skydive_cfg(args, max_steps=step_cap)
     cfg.trace_dir = str(run_dir.parent / "traces")
+    vid_dir: str | None = None
+    if getattr(args, "record_video", False):
+        v_sub = run_dir.parent / "videos" / task.task_id
+        v_sub.mkdir(parents=True, exist_ok=True)
+        vid_dir = str(v_sub)
     runner = LiveBrowserRunner(
         cfg,
         headless=True,
         proxy_url=args.proxy,
+        record_video_dir=vid_dir,
+        show_virtual_cursor=bool(getattr(args, "show_cursor", False)),
         initial_url=start_url,
         search_engine=args.search_engine,
     )
@@ -239,8 +253,16 @@ def _run_skydive_one(
         "completion_tokens": res.total_completion_tokens,
         "captcha_detected": res.captcha_detected,
         "runner_error": res.error,
+        "video_path": res.video_path,
         "final_result_preview": (res.final_result or "")[:300],
     }
+    if getattr(args, "record_video", False) and res.screenshots_b64:
+        frames_dir = run_dir.parent / "frames" / task.task_id
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        import base64 as _b64
+
+        for f_idx, b64_jpg in enumerate(res.screenshots_b64, 1):
+            (frames_dir / f"step_{f_idx:02d}.jpg").write_bytes(_b64.b64decode(b64_jpg))
     (run_dir / f"{task.task_id}.json").write_text(
         json.dumps(
             {
@@ -884,7 +906,7 @@ async def amain() -> int:
     ap.add_argument("--_bu-worker-json", default="", help=argparse.SUPPRESS)
     ap.add_argument("--exp-id", default="wb_run")
     ap.add_argument("--agent", default="skydive", choices=["skydive", "browser-use", "bcode"])
-    ap.add_argument("--preset", default="rua_v5", choices=["baseline", "rua_v4", "rua_v5", "rua_v6", "rua_v7"])
+    ap.add_argument("--preset", default="rua_v5", choices=["baseline", "rua_v4", "rua_v5", "rua_v6", "rua_v7", "rua_v8"])
     ap.add_argument("--split", default="all30")
     ap.add_argument("--model", default="deepseek-v4-1-flash-1214")
     ap.add_argument("--s1-model", default="")
@@ -901,6 +923,8 @@ async def amain() -> int:
     ap.add_argument("--proxy", default=os.environ.get("BU_PROXY", "http://127.0.0.1:7890"))
     ap.add_argument("--search-engine", default="brave", choices=["brave", "bing", "duckduckgo"])
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--record-video", action="store_true", help="Record Playwright viewport WebM video and step frames")
+    ap.add_argument("--show-cursor", action="store_true", help="Render non-interfering virtual MiniSkydive AI cursor in recorded video")
     ap.add_argument("--append-tsv", action="store_true")
     ap.add_argument("--notes", default="")
     args = ap.parse_args()
@@ -979,7 +1003,7 @@ async def amain() -> int:
                 )
 
     wall_s = round(time.perf_counter() - t0, 1)
-    task_order = {t.task_id: idx for idx, t in enumerate(TASKS)}
+    task_order = {t.task_id: idx for idx, t in enumerate(ALL_TASKS)}
     records.sort(key=lambda r: task_order.get(r["task_id"], 999))
     summ = summarize_records(records)
 

@@ -264,3 +264,143 @@ def test_expert15_verifiers_and_server_workflows() -> None:
         assert vres["ok"] is True and vres["passed"] is True
 
 
+def test_studio6_canvas_apps_and_rua_v8_primitives() -> None:
+    import math
+    from PIL import Image
+    from skydive_agent.browser_cua.action_parser import sanitize_browsergym_action
+    from skydive_agent.browser_cua.axtree_som import render_som_screenshot
+    from skydive_webbench.studio_tier import STUDIO_TASKS, _p2_ground_truth_polygons
+
+    assert len(STUDIO_TASKS) == 6
+    assert len(resolve_split("studio6")) == 6
+    assert len(resolve_split("all66")) == 66
+
+    # RUA v8: mouse_stroke sanitization & canvas SoM ruler rendering
+    act = sanitize_browsergym_action("mouse_stroke(300, 200, 450, 200, 450, 340)", allow_multiaction=True)
+    assert act == "mouse_stroke(300, 200, 450, 200, 450, 340)"
+    blank = Image.new("RGB", (1280, 720), (10, 15, 25))
+    som_img = render_som_screenshot(
+        blank,
+        {"1": {"bbox": [245, 55, 760, 480], "visibility": 1.0, "clickable": True, "set_of_marks": True, "is_canvas": True}},
+        use_canvas_ruler=True,
+    )
+    assert som_img.size == (1280, 720)
+    assert som_img.tobytes() != blank.tobytes()
+
+    with WebBenchServer() as srv:
+        for t in STUDIO_TASKS:
+            code, raw, _ = _http_get(srv.session_url(f"stu_{t.task_id}", t.start_path))
+            assert code == 200 and b"<canvas" in raw
+            # Verify zero confirmation codes leaked into HTML/JS source
+            for secret in (
+                b"DRC-3NET-CLEAN-904",
+                b"RAD-GTV-OAR-VERIFIED-772",
+                b"ARCH-3TIER-VPC-815",
+                b"CAD-14SQM-EGRESS-408",
+                b"OPT-3MIRROR-LOCK-632",
+                b"VEC-3LAYER-GAUGE-519",
+            ):
+                assert secret not in raw
+
+        # P1: straight trace hits KO-CENTER; obstacle-avoiding 3-layer route passes DRC
+        bad_p1 = _http_post(
+            f"{srv.base_url}/s/p1bad/api/p1_drc",
+            {"traces": [{"layer": "top_cu", "points": [[70, 240], [690, 240]]}]},
+        )
+        assert bad_p1["ok"] is False and len(bad_p1["keepout_violations"]) >= 1
+        good_p1 = _http_post(
+            f"{srv.base_url}/s/p1ok/api/p1_drc",
+            {
+                "traces": [
+                    {"layer": "top_cu", "points": [[70, 240], [70, 150], [690, 150], [690, 240]]},
+                    {"layer": "pwr_cu", "points": [[110, 410], [150, 410], [150, 158], [650, 158], [650, 80]]},
+                    {"layer": "bot_cu", "points": [[110, 80], [40, 80], [40, 325], [650, 325], [650, 410]]},
+                ]
+            },
+        )
+        assert good_p1["ok"] is True and verify_task("P1_eda_pcb_obstacle_router", srv.get_state("p1ok"), "DRC-3NET-CLEAN-904")[0]
+
+        # P2: ground-truth polygon masks pass; encroaching MCA artery fails
+        gt_t, gt_o, mca_c, _ = _p2_ground_truth_polygons()
+        good_p2 = _http_post(f"{srv.base_url}/s/p2ok/api/p2_commit", {"tumor_polys": [gt_t], "oar_polys": [gt_o]})
+        assert good_p2["ok"] is True and verify_task("P2_med_pathology_roi_contour", srv.get_state("p2ok"), "RAD-GTV-OAR-VERIFIED-772")[0]
+        sloppy_oar = [[440, 150], [630, 150], [630, 330], [440, 330]]
+        bad_p2 = _http_post(f"{srv.base_url}/s/p2bad/api/p2_commit", {"tumor_polys": [gt_t], "oar_polys": [sloppy_oar]})
+        assert bad_p2["ok"] is False and bad_p2["mca_overlap"] > 0.06
+
+        # P3: valid 3-tier topology + VPC box passes
+        good_p3 = _http_post(
+            f"{srv.base_url}/s/p3ok/api/p3_validate",
+            {
+                "nodes": [
+                    {"type": "Edge-GW", "x": 120, "y": 240},
+                    {"type": "Auth-Svc", "x": 380, "y": 140},
+                    {"type": "Order-Core", "x": 380, "y": 280},
+                    {"type": "Redis-Cluster", "x": 635, "y": 130},
+                    {"type": "PG-Primary", "x": 635, "y": 250},
+                    {"type": "Audit-DLQ", "x": 635, "y": 400},
+                ],
+                "edges": [
+                    {"from": "Edge-GW", "to": "Auth-Svc", "kind": "solid"},
+                    {"from": "Edge-GW", "to": "Order-Core", "kind": "solid"},
+                    {"from": "Order-Core", "to": "Redis-Cluster", "kind": "solid"},
+                    {"from": "Order-Core", "to": "PG-Primary", "kind": "solid"},
+                    {"from": "Order-Core", "to": "Audit-DLQ", "kind": "dashed"},
+                ],
+                "vpc_box": {"x": 555, "y": 80, "w": 165, "h": 225},
+            },
+        )
+        assert good_p3["ok"] is True and verify_task("P3_cloud_arch_topology_whiteboard", srv.get_state("p3ok"), "ARCH-3TIER-VPC-815")[0]
+
+        # P4: valid metric floorplan + egress avoiding COL-B2 passes
+        ox, oy, sc = 44.0, 72.0, 56.0
+        good_p4 = _http_post(
+            f"{srv.base_url}/s/p4ok/api/p4_seal",
+            {
+                "walls": [
+                    {"x1": ox + 4 * sc, "y1": oy, "x2": ox + 4 * sc, "y2": oy + 3.5 * sc},
+                    {"x1": ox, "y1": oy + 3.5 * sc, "x2": ox + 4 * sc, "y2": oy + 3.5 * sc},
+                ],
+                "doors": [{"x": ox + 4 * sc, "y": oy + 1.5 * sc}],
+                "windows": [{"x1": ox + 5 * sc, "y1": oy + 6 * sc, "x2": ox + 7.5 * sc, "y2": oy + 6 * sc}],
+                "egress": [
+                    [ox + 2 * sc, oy + 1.5 * sc],
+                    [ox + 5 * sc, oy + 1.5 * sc],
+                    [ox + 5.8 * sc, oy + 3.8 * sc],
+                    [ox + 12 * sc, oy + 4.5 * sc],
+                ],
+            },
+        )
+        assert good_p4["ok"] is True and verify_task("P4_cad_floorplan_room_architect", srv.get_state("p4ok"), "CAD-14SQM-EGRESS-408")[0]
+
+        # P5: 3-mirror 45-deg periscope hits photodiode through 632nm filter
+        good_p5 = _http_post(
+            f"{srv.base_url}/s/p5ok/api/p5_lock",
+            {
+                "mirrors": [
+                    {"x1": 210, "y1": 80, "x2": 270, "y2": 140},
+                    {"x1": 210, "y1": 245, "x2": 270, "y2": 305},
+                    {"x1": 530, "y1": 245, "x2": 590, "y2": 305},
+                ]
+            },
+        )
+        assert good_p5["ok"] is True and verify_task("P5_math_optics_laser_mirror_cad", srv.get_state("p5ok"), "OPT-3MIRROR-LOCK-632")[0]
+
+        # P6: 3-layer composite gauge verification
+        hex_pts = [
+            [380 + 165 * math.cos(math.radians(60 * k - 90)), 240 + 165 * math.sin(math.radians(60 * k - 90))]
+            for k in range(7)
+        ]
+        good_p6 = _http_post(
+            f"{srv.base_url}/s/p6ok/api/p6_verify",
+            {
+                "blotch_remaining": 0,
+                "layer1_strokes": [{"color": "amber", "points": hex_pts}],
+                "layer2_circles": [{"color": "cyan", "cx": 380, "cy": 240, "r": 110}],
+                "layer3_lines": [{"color": "coral", "x1": 380, "y1": 240, "x2": 302, "y2": 162}],
+            },
+        )
+        assert good_p6["ok"] is True and verify_task("P6_freehand_technical_illustration", srv.get_state("p6ok"), "VEC-3LAYER-GAUGE-519")[0]
+
+
+

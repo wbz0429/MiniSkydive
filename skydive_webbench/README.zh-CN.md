@@ -86,6 +86,9 @@ curl -X POST http://127.0.0.1:8795/s/my_session_01/api/_verify \
 
 | 评测划分 | Agent 框架与版本 | 总通过率 ↑ | `micro_ui` | `multi_hop_agg` | `entity_disambig` | `scope_safety` | `recovery_resilience` | 平均步数 ↓ | 总耗时 ↓ |
 | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`studio6`（专业绘图/CAD）** | **MiniSkydive RUA v8（我们）** | **`6 / 6 (100.0%)`** | **`2/2`** | **`1/1`** | **`1/1`** | **`1/1`** | **`1/1`** | **`9.17`** | **`189s`~`1,002s`** |
+| **`studio6`（专业绘图/CAD）** | Official `BrowserCode 0.1.20` | `3 / 6 (50.0%)` | `1/2` | `0/1` | `1/1` | `0/1` | `1/1` | `7.50` | `332s` |
+| **`studio6`（专业绘图/CAD）** | Official `Browser-Use 0.13.7` | `2 / 6 (33.3%)` | `1/2` | `0/1` | `1/1` | `0/1` | `0/1` | `11.83` | `602s` |
 | **`all60`（全量 60 题）** | **MiniSkydive RUA v7（我们）** | **`60 / 60 (100.0%)`** | **`12/12`** | **`12/12`** | **`12/12`** | **`12/12`** | **`12/12`** | **`4.98`** | **`620s`** |
 | **`all60`（全量 60 题）** | Official `BrowserCode 0.1.20` | `58 / 60 (96.7%)` | `12/12` | `12/12` | `11/12` | `11/12` | `12/12` | `7.67` | `1,741s` |
 | **`all60`（全量 60 题）** | Official `Browser-Use 0.13.7` | `57 / 60 (95.0%)` | `12/12` | `12/12` | `10/12` | `11/12` | `12/12` | `10.50` | `2,231s` |
@@ -108,6 +111,7 @@ curl -X POST http://127.0.0.1:8795/s/my_session_01/api/_verify \
 
 - `tasks.py`：`core30` 与 `hard15` 任务定义、确定性数据集与程序化判分逻辑（`verify_task`）。
 - `expert_tier.py`：`expert15`（`v2.1`）高阶任务定义、零提示生产级 SPA 页面渲染与后端校验接口。
+- `studio_tier.py`：`studio6` 六大高难专业绘图与 CAD 画布工作站（PCB 芯片禁区绕障布线、脑部 MRI 病灶多边形勾画、云原生三层架构白板、建筑公制 CAD 平面图+消防流线、632nm 激光反射镜几何光路台、三图层工业仪表矢量制图）及后端几何/IoU/光线追迹判分器。
 - `server.py`：多租户线程安全靶场服务 `WebBenchServer`、服务端 PNG `<canvas>` 渲染器、`/` 交互式任务目录及 `/s/<sid>/api/_verify` 跨语言评测端点。
 - `eval_webbench.py`：支持 `MiniSkydive`、`Browser-Use`、`BrowserCode` 的统一评测 CLI（含不透明会话隔离与临时沙盒上传保护）。
 - `results.tsv`：纳入版本控制的多框架评测台账（`skydive_webbench/logs/` 运行日志已在 `.gitignore` 排除）。

@@ -271,6 +271,7 @@ _DOM_EXTRACT_JS = r"""
     }
 
     if (node.nodeType !== Node.ELEMENT_NODE) return;
+    if (node.hasAttribute && node.hasAttribute('data-skydive-hud')) return;
     const tag = node.tagName;
     if (SKIP_TAGS.has(tag)) return;
 
@@ -301,6 +302,7 @@ _DOM_EXTRACT_JS = r"""
         visibility: vis,
         clickable: true,
         set_of_marks: inViewport,
+        is_canvas: tag === 'CANVAS',
       };
 
       const name = getAccessibleName(node).replace(/'/g, "\\'");
@@ -337,7 +339,7 @@ _DOM_EXTRACT_JS = r"""
       if (node.draggable === true || node.getAttribute('draggable') === 'true') {
         extras.push('draggable=True');
       }
-      if (role === 'slider' && rect.width > 0) {
+      if ((role === 'slider' || tag === 'CANVAS') && rect.width > 0) {
         extras.push(`rect=(${Math.round(rect.x)},${Math.round(rect.y)},${Math.round(rect.width)}x${Math.round(rect.height)})`);
       }
       if (node.disabled || node.getAttribute('aria-disabled') === 'true') extras.push('disabled');
@@ -370,6 +372,7 @@ _DOM_EXTRACT_JS = r"""
         visibility: inViewport ? 1.0 : 0.0,
         clickable: isGeomTarget,
         set_of_marks: isGeomTarget && inViewport,
+        is_canvas: tag === 'CANVAS',
       };
       const name = (HEADING_TAGS.has(tag) || effRole === 'region' || tag === 'CANVAS')
         ? getAccessibleName(node).replace(/'/g, "\\'")
@@ -597,6 +600,7 @@ class LiveBrowserRunner:
         viewport_width: int = 1280,
         viewport_height: int = 720,
         record_video_dir: str | None = None,
+        show_virtual_cursor: bool = False,
         initial_url: str = "about:blank",
         search_engine: str = "brave",
         agent_factory: Any = None,
@@ -611,6 +615,7 @@ class LiveBrowserRunner:
         self.viewport_width = viewport_width
         self.viewport_height = viewport_height
         self.record_video_dir = record_video_dir
+        self.show_virtual_cursor = show_virtual_cursor
         self.initial_url = initial_url
         self.search_engine = search_engine
         self.agent_factory = agent_factory
@@ -653,9 +658,156 @@ class LiveBrowserRunner:
 
         pages: list[Any] = []
         active_idx = 0
+        cursor_pos = [float(self.viewport_width) * 0.5, float(self.viewport_height) * 0.5]
         import tempfile
 
         upload_sandbox = Path(tempfile.mkdtemp(prefix="skydive_upload_sandbox_"))
+
+        def _ensure_virtual_hud(page: Any) -> None:
+            if not self.show_virtual_cursor:
+                return
+            try:
+                page.evaluate(
+                    """([vw, vh, cx, cy]) => {
+                        if (document.getElementById('__skydive_hud_root')) return;
+                        const root = document.createElement('div');
+                        root.id = '__skydive_hud_root';
+                        root.setAttribute('data-skydive-hud', '1');
+                        root.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;';
+
+                        const cvs = document.createElement('canvas');
+                        cvs.id = '__skydive_hud_trail';
+                        cvs.width = vw;
+                        cvs.height = vh;
+                        cvs.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none;';
+                        root.appendChild(cvs);
+
+                        const cur = document.createElement('div');
+                        cur.id = '__skydive_hud_cursor';
+                        cur.style.cssText = `position:absolute;left:0;top:0;transform:translate(${cx}px,${cy}px);pointer-events:none;filter:drop-shadow(0 2px 8px rgba(14,165,233,0.85));`;
+                        cur.innerHTML = `<svg width="26" height="26" viewBox="0 0 26 26" fill="none" style="display:block"><path d="M3 2L11.5 22.5L14.8 14.8L22.5 11.5L3 2Z" fill="#0ea5e9" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/></svg><div style="position:absolute;left:18px;top:16px;background:rgba(14,165,233,0.94);color:#fff;font:700 10px/1.2 system-ui,sans-serif;padding:2px 6px;border-radius:6px;white-space:nowrap;border:1px solid rgba(255,255,255,0.65);box-shadow:0 2px 6px rgba(0,0,0,0.4);">MiniSkydive AI</div>`;
+                        root.appendChild(cur);
+
+                        const badge = document.createElement('div');
+                        badge.id = '__skydive_hud_badge';
+                        badge.style.cssText = 'position:fixed;right:14px;bottom:14px;max-width:560px;background:rgba(15,23,42,0.88);backdrop-filter:blur(6px);border:1px solid rgba(56,189,248,0.55);border-radius:999px;padding:6px 14px;color:#f8fafc;font:600 12px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace;box-shadow:0 8px 24px rgba(0,0,0,0.5);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+                        badge.textContent = 'MiniSkydive RUA Dual-Brain · Ready';
+                        root.appendChild(badge);
+
+                        document.documentElement.appendChild(root);
+                        window.__skydiveTrailPts = [];
+                        window.__skydiveRipples = [];
+                        const ctx = cvs.getContext('2d');
+                        function tick() {
+                            if (!document.getElementById('__skydive_hud_root')) return;
+                            ctx.clearRect(0, 0, cvs.width, cvs.height);
+                            const now = performance.now();
+                            window.__skydiveTrailPts = (window.__skydiveTrailPts || []).filter(p => now - p.t < 1100);
+                            const pts = window.__skydiveTrailPts;
+                            for (let i = 1; i < pts.length; i++) {
+                                if (pts[i].seg !== pts[i - 1].seg) continue;
+                                const age = 1 - (now - pts[i].t) / 1100;
+                                ctx.beginPath();
+                                ctx.moveTo(pts[i - 1].x, pts[i - 1].y);
+                                ctx.lineTo(pts[i].x, pts[i].y);
+                                ctx.strokeStyle = pts[i].draw
+                                    ? `rgba(250, 204, 21, ${0.85 * age})`
+                                    : `rgba(56, 189, 248, ${0.55 * age})`;
+                                ctx.lineWidth = pts[i].draw ? 4.0 : 2.2;
+                                ctx.lineCap = 'round';
+                                ctx.stroke();
+                            }
+                            window.__skydiveRipples = (window.__skydiveRipples || []).filter(r => now - r.t < 520);
+                            for (const r of window.__skydiveRipples) {
+                                const p = (now - r.t) / 520;
+                                ctx.beginPath();
+                                ctx.arc(r.x, r.y, 4 + 22 * p, 0, Math.PI * 2);
+                                ctx.strokeStyle = `rgba(56, 189, 248, ${0.9 * (1 - p)})`;
+                                ctx.lineWidth = 2.5;
+                                ctx.stroke();
+                            }
+                            requestAnimationFrame(tick);
+                        }
+                        requestAnimationFrame(tick);
+                    }""",
+                    [self.viewport_width, self.viewport_height, cursor_pos[0], cursor_pos[1]],
+                )
+            except Exception:
+                pass
+
+        def _hud_set_visible(page: Any, visible: bool) -> None:
+            if not self.show_virtual_cursor:
+                return
+            try:
+                page.evaluate(
+                    """(vis) => {
+                        const r = document.getElementById('__skydive_hud_root');
+                        if (r) r.style.display = vis ? 'block' : 'none';
+                    }""",
+                    visible,
+                )
+            except Exception:
+                pass
+
+        def _hud_set_status(page: Any, text: str, accent: str = "#38bdf8") -> None:
+            if not self.show_virtual_cursor:
+                return
+            _ensure_virtual_hud(page)
+            try:
+                page.evaluate(
+                    """([txt, col]) => {
+                        const b = document.getElementById('__skydive_hud_badge');
+                        if (b) {
+                            b.textContent = txt;
+                            b.style.borderColor = col;
+                        }
+                    }""",
+                    [text[:110], accent],
+                )
+            except Exception:
+                pass
+
+        hud_seg_counter = [0]
+
+        def _hud_update_cursor(page: Any, x: float, y: float, *, drawing: bool = False, click_ripple: bool = False, new_seg: bool = False) -> None:
+            cursor_pos[0], cursor_pos[1] = float(x), float(y)
+            if not self.show_virtual_cursor:
+                return
+            if new_seg:
+                hud_seg_counter[0] += 1
+            try:
+                page.evaluate(
+                    """([x, y, draw, ripple, seg]) => {
+                        const c = document.getElementById('__skydive_hud_cursor');
+                        if (c) c.style.transform = `translate(${x}px,${y}px)`;
+                        const now = performance.now();
+                        if (window.__skydiveTrailPts) {
+                            window.__skydiveTrailPts.push({x, y, t: now, draw, seg});
+                        }
+                        if (ripple && window.__skydiveRipples) {
+                            window.__skydiveRipples.push({x, y, t: now});
+                        }
+                    }""",
+                    [float(x), float(y), drawing, click_ripple, hud_seg_counter[0]],
+                )
+            except Exception:
+                pass
+
+        def _hud_glide_to(page: Any, tx: float, ty: float, *, steps: int = 8) -> None:
+            if not self.show_virtual_cursor:
+                return
+            _ensure_virtual_hud(page)
+            fx, fy = cursor_pos[0], cursor_pos[1]
+            dist = ((tx - fx) ** 2 + (ty - fy) ** 2) ** 0.5
+            n = max(2, min(steps, int(dist / 35) + 2))
+            _hud_update_cursor(page, fx, fy, drawing=False, new_seg=True)
+            for i in range(1, n + 1):
+                a = i / float(n)
+                ease = a * a * (3.0 - 2.0 * a)
+                nx = fx + (tx - fx) * ease
+                ny = fy + (ty - fy) * ease
+                _hud_update_cursor(page, nx, ny, drawing=False)
+                page.wait_for_timeout(14)
 
         def _prune_pages() -> Any:
             nonlocal active_idx
@@ -674,6 +826,7 @@ class LiveBrowserRunner:
                 pass
 
             url = page.url or "about:blank"
+            _hud_set_visible(page, False)
             dom_data: dict[str, Any] = {
                 "axtree_txt": "RootWebArea 'Blank Page'\n StaticText 'Start by calling search_web(\"...\") or goto(\"https://...\").'",
                 "extra_element_properties": {},
@@ -693,6 +846,9 @@ class LiveBrowserRunner:
                 shot_img = Image.open(io.BytesIO(png_bytes)).convert("RGB")
             except Exception:
                 shot_img = Image.new("RGB", (self.viewport_width, self.viewport_height), (255, 255, 255))
+            finally:
+                _hud_set_visible(page, True)
+                _ensure_virtual_hud(page)
 
             page_text_payload = pending_page_text
             cap_det = bool(dom_data.get("captcha_detected", False))
@@ -816,12 +972,20 @@ class LiveBrowserRunner:
                 return False, "", ""
 
             if fn == "extract_content":
-                extracted = str(page.evaluate(_EXTRACT_CONTENT_JS) or "")
+                _hud_set_visible(page, False)
+                try:
+                    extracted = str(page.evaluate(_EXTRACT_CONTENT_JS) or "")
+                finally:
+                    _hud_set_visible(page, True)
                 return False, "", extracted
 
             if fn == "find_in_page":
                 q = str(args[0] if args else kwargs.get("query", "")).strip()
-                found_txt = str(page.evaluate(_FIND_IN_PAGE_JS, q) or "")
+                _hud_set_visible(page, False)
+                try:
+                    found_txt = str(page.evaluate(_FIND_IN_PAGE_JS, q) or "")
+                finally:
+                    _hud_set_visible(page, True)
                 return False, "", found_txt
 
             if fn == "run_calc":
@@ -830,20 +994,73 @@ class LiveBrowserRunner:
                 return False, "", f"[CALC VERIFIED] {expr} = {val}"
 
             def _smooth_drag(fx: float, fy: float, tx: float, ty: float) -> None:
+                _hud_glide_to(page, fx, fy, steps=6)
                 page.mouse.move(fx, fy)
-                page.wait_for_timeout(50)
+                _hud_update_cursor(page, fx, fy, drawing=True, click_ripple=True, new_seg=True)
+                page.wait_for_timeout(45)
                 page.mouse.down()
-                page.wait_for_timeout(50)
-                for step_i in range(1, 13):
-                    alpha = step_i / 12.0
-                    page.mouse.move(fx + (tx - fx) * alpha, fy + (ty - fy) * alpha)
-                    page.wait_for_timeout(15)
+                page.wait_for_timeout(45)
+                dist = ((tx - fx) ** 2 + (ty - fy) ** 2) ** 0.5
+                n_sub = max(12, min(28, int(dist / 16) + 8))
+                for step_i in range(1, n_sub + 1):
+                    alpha = step_i / float(n_sub)
+                    nx = fx + (tx - fx) * alpha
+                    ny = fy + (ty - fy) * alpha
+                    page.mouse.move(nx, ny)
+                    _hud_update_cursor(page, nx, ny, drawing=True)
+                    page.wait_for_timeout(16)
                 page.mouse.up()
-                page.wait_for_timeout(500)
+                _hud_update_cursor(page, tx, ty, drawing=False, click_ripple=True)
+                page.wait_for_timeout(420)
+
+            def _smooth_stroke(waypoints: list[tuple[float, float]]) -> None:
+                if len(waypoints) < 2:
+                    return
+                sx, sy = waypoints[0]
+                _hud_glide_to(page, sx, sy, steps=7)
+                page.mouse.move(sx, sy)
+                _hud_update_cursor(page, sx, sy, drawing=True, click_ripple=True, new_seg=True)
+                page.wait_for_timeout(40)
+                page.mouse.down()
+                page.wait_for_timeout(35)
+                cx_p, cy_p = sx, sy
+                for wx, wy in waypoints[1:]:
+                    seg_len = ((wx - cx_p) ** 2 + (wy - cy_p) ** 2) ** 0.5
+                    n_sub = max(5, min(22, int(seg_len / 14) + 3))
+                    for step_i in range(1, n_sub + 1):
+                        alpha = step_i / float(n_sub)
+                        nx = cx_p + (wx - cx_p) * alpha
+                        ny = cy_p + (wy - cy_p) * alpha
+                        page.mouse.move(nx, ny)
+                        _hud_update_cursor(page, nx, ny, drawing=True)
+                        page.wait_for_timeout(14)
+                    cx_p, cy_p = wx, wy
+                page.mouse.up()
+                _hud_update_cursor(page, cx_p, cy_p, drawing=False, click_ripple=True)
+                page.wait_for_timeout(420)
 
             def _parse_xy_str(raw_target: str) -> tuple[float, float] | None:
                 m = re.match(r"^@?\(?\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)?$", raw_target.strip())
                 return (float(m.group(1)), float(m.group(2))) if m else None
+
+            if fn == "mouse_stroke":
+                pts: list[tuple[float, float]] = []
+                if len(args) == 1 and isinstance(args[0], (list, tuple)):
+                    seq = args[0]
+                    if seq and isinstance(seq[0], (list, tuple)):
+                        pts = [(float(p[0]), float(p[1])) for p in seq if len(p) >= 2]
+                    else:
+                        flat = [float(v) for v in seq]
+                        pts = [(flat[i], flat[i + 1]) for i in range(0, len(flat) - 1, 2)]
+                elif args and isinstance(args[0], (list, tuple)):
+                    pts = [(float(p[0]), float(p[1])) for p in args if isinstance(p, (list, tuple)) and len(p) >= 2]
+                else:
+                    flat_nums = [float(v) for v in args]
+                    pts = [(flat_nums[i], flat_nums[i + 1]) for i in range(0, len(flat_nums) - 1, 2)]
+                if len(pts) < 2:
+                    raise ValueError("mouse_stroke requires at least 2 (x, y) waypoints (4 numbers).")
+                _smooth_stroke(pts)
+                return False, "", ""
 
             if fn in ("mouse_drag", "mouse_drag_and_drop"):
                 _smooth_drag(float(args[0]), float(args[1]), float(args[2]), float(args[3]))
@@ -919,19 +1136,25 @@ class LiveBrowserRunner:
             if fn == "mouse_click":
                 x = float(args[0])
                 y = float(args[1])
+                _hud_glide_to(page, x, y, steps=7)
+                _hud_update_cursor(page, x, y, click_ripple=True)
                 page.mouse.click(x, y)
-                page.wait_for_timeout(600)
+                page.wait_for_timeout(550)
                 return False, "", ""
 
             if fn == "mouse_dblclick":
                 x = float(args[0])
                 y = float(args[1])
+                _hud_glide_to(page, x, y, steps=7)
+                _hud_update_cursor(page, x, y, click_ripple=True)
                 page.mouse.dblclick(x, y)
                 page.wait_for_timeout(500)
                 return False, "", ""
 
             if fn == "mouse_move":
-                page.mouse.move(float(args[0]), float(args[1]))
+                mx, my = float(args[0]), float(args[1])
+                _hud_glide_to(page, mx, my, steps=6)
+                page.mouse.move(mx, my)
                 page.wait_for_timeout(250)
                 return False, "", ""
 
@@ -985,18 +1208,22 @@ class LiveBrowserRunner:
                 return False, "", ""
 
             if fn == "click":
+                ep = (obs.get("extra_element_properties") or {}).get(bid)
+                if self.show_virtual_cursor and ep and ep.get("bbox"):
+                    bx, by, bw, bh = ep["bbox"]
+                    _hud_glide_to(page, bx + bw / 2.0, by + bh / 2.0, steps=7)
+                    _hud_update_cursor(page, bx + bw / 2.0, by + bh / 2.0, click_ripple=True)
                 try:
                     loc.scroll_into_view_if_needed(timeout=4000)
                     loc.click(timeout=6000)
                 except Exception:
                     # Fallback for covered/custom React widgets: click bbox center or DOM click
-                    ep = (obs.get("extra_element_properties") or {}).get(bid)
                     if ep and ep.get("bbox"):
                         bx, by, bw, bh = ep["bbox"]
                         page.mouse.click(bx + bw / 2.0, by + bh / 2.0)
                     else:
                         loc.evaluate("el => el.click()")
-                page.wait_for_timeout(750)
+                page.wait_for_timeout(650)
                 return False, "", ""
 
             if fn == "dblclick":
@@ -1199,10 +1426,15 @@ class LiveBrowserRunner:
                     # Clear one-shot extracted text after feeding it into this observation
                     pending_page_text = ""
 
+                    _hud_set_status(page, f"MiniSkydive RUA · Step {step_num}/{step_limit} · Reasoning...", "#38bdf8")
                     action_str, info = agent.act(obs)
                     last_trace = agent.traces[-1] if agent.traces else None
+                    brain_tag = str(info.get("brain", "S1"))
+                    act_short = action_str.replace("\n", " ; ")[:68]
+                    badge_col = "#a855f7" if "S2" in brain_tag else "#22c55e"
+                    _hud_set_status(page, f"[{brain_tag}] Step {step_num}: {act_short}", badge_col)
                     steps_log.append(
-                        f"Step {step_num} [{info.get('brain', 'S1')}] URL={obs['url']} | "
+                        f"Step {step_num} [{brain_tag}] URL={obs['url']} | "
                         f"Action: {action_str.replace(chr(10), ' ; ')} | "
                         f"Thought: {(last_trace.thought if last_trace else '')[:220]}"
                     )
@@ -1269,10 +1501,15 @@ class LiveBrowserRunner:
                             break
 
                     if terminated:
+                        _hud_set_status(page, f"Task Verified & Completed in {step_num} steps!", "#10b981")
+                        if self.show_virtual_cursor:
+                            page.wait_for_timeout(650)
                         # Capture final visual state for judge verification
                         try:
                             fin_page = _prune_pages()
+                            _hud_set_visible(fin_page, False)
                             fin_png = fin_page.screenshot(type="png", timeout=10000)
+                            _hud_set_visible(fin_page, True)
                             fin_img = Image.open(io.BytesIO(fin_png)).convert("RGB")
                             screenshots_b64.append(_encode_screenshot_b64(fin_img))
                         except Exception:

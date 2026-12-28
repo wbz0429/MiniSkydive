@@ -1392,8 +1392,10 @@ def verify_task(
 
 
 from .expert_tier import EXPERT_TASKS, expected_ea1, verify_expert_task  # noqa: E402
+from .studio_tier import STUDIO_TASKS, verify_studio_task  # noqa: E402
 
 TASKS.extend(EXPERT_TASKS)
+ALL_TASKS: list[TaskSpec] = list(TASKS) + list(STUDIO_TASKS)
 
 _orig_verify_task = verify_task
 
@@ -1404,6 +1406,9 @@ def verify_task(  # type: ignore[no-redef]
     final_answer: str,
     visited_urls: list[str] | None = None,
 ) -> tuple[bool, str]:
+    stu_res = verify_studio_task(task_id, state, final_answer, visited_urls)
+    if stu_res is not None:
+        return stu_res
     exp_res = verify_expert_task(task_id, state, final_answer, visited_urls)
     if exp_res is not None:
         return exp_res

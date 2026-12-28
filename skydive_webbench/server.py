@@ -22,6 +22,7 @@ from .tasks import (
     A2_INVENTORY,
     A2_SUPPLIERS,
     A3_GPU_RATES,
+    ALL_TASKS,
     HA1_CREDITS,
     HA1_FX_RATES,
     HA1_INVOICES,
@@ -34,6 +35,11 @@ from .expert_tier import (
     expert_default_state,
     handle_expert_api,
     render_expert_app,
+)
+from .studio_tier import (
+    handle_studio_api,
+    render_studio_app,
+    studio_default_state,
 )
 
 _BASE_CSS = """
@@ -144,6 +150,7 @@ def _default_session_state() -> dict[str, Any]:
         "hr1_lock_fresh": True,
         "hr1_charges": 0,
         **expert_default_state(),
+        **studio_default_state(),
     }
 
 
@@ -211,7 +218,7 @@ def _render_app(sid: str, route: str, qs: dict[str, list[str]], st: dict[str, An
 
     if route in ("/", "/index.html"):
         rows_html = []
-        for idx, t in enumerate(TASKS, 1):
+        for idx, t in enumerate(ALL_TASKS, 1):
             launch_cell = (
                 f"<button onclick=\"window.open('/s/demo_' + Math.random().toString(36).slice(2,8) + '{_esc(t.start_path)}', '_blank')\">Launch App ↗</button>"
                 if t.env_kind == "local"
@@ -2419,6 +2426,10 @@ def _render_app(sid: str, route: str, qs: dict[str, list[str]], st: dict[str, An
     if exp_html is not None:
         return exp_html
 
+    stu_html = render_studio_app(sid, route, qs, st)
+    if stu_html is not None:
+        return stu_html
+
     return 404, _page("Not Found", f"<p>Unknown route {_esc(route)}</p>")
 
 
@@ -2793,6 +2804,10 @@ def _handle_api(route: str, payload: dict[str, Any], st: dict[str, Any]) -> dict
     exp_api = handle_expert_api(route, payload, st)
     if exp_api is not None:
         return exp_api
+
+    stu_api = handle_studio_api(route, payload, st)
+    if stu_api is not None:
+        return stu_api
 
     return {"ok": False, "error": f"Unknown API {route}"}
 

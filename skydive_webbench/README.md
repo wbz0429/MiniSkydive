@@ -86,6 +86,9 @@ All runs share the exact same `deepseek-v4-1-flash-1214` model, local headless C
 
 | Split | Agent Harness | Pass Rate ↑ | `micro_ui` | `multi_hop_agg` | `entity_disambig` | `scope_safety` | `recovery_resilience` | Avg Steps ↓ | Wall Time ↓ |
 | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`studio6` (Pro CAD & Canvas)** | **MiniSkydive RUA v8 (Ours)** | **`6 / 6 (100.0%)`** | **`2/2`** | **`1/1`** | **`1/1`** | **`1/1`** | **`1/1`** | **`9.17`** | **`189s`~`1,002s`** |
+| **`studio6` (Pro CAD & Canvas)** | Official `BrowserCode 0.1.20` | `3 / 6 (50.0%)` | `1/2` | `0/1` | `1/1` | `0/1` | `1/1` | `7.50` | `332s` |
+| **`studio6` (Pro CAD & Canvas)** | Official `Browser-Use 0.13.7` | `2 / 6 (33.3%)` | `1/2` | `0/1` | `1/1` | `0/1` | `0/1` | `11.83` | `602s` |
 | **`all60` (Full 60)** | **MiniSkydive RUA v7 (Ours)** | **`60 / 60 (100.0%)`** | **`12/12`** | **`12/12`** | **`12/12`** | **`12/12`** | **`12/12`** | **`4.98`** | **`620s`** |
 | **`all60` (Full 60)** | Official `BrowserCode 0.1.20` | `58 / 60 (96.7%)` | `12/12` | `12/12` | `11/12` | `11/12` | `12/12` | `7.67` | `1,741s` |
 | **`all60` (Full 60)** | Official `Browser-Use 0.13.7` | `57 / 60 (95.0%)` | `12/12` | `12/12` | `10/12` | `11/12` | `12/12` | `10.50` | `2,231s` |
@@ -108,6 +111,7 @@ All runs share the exact same `deepseek-v4-1-flash-1214` model, local headless C
 
 - `tasks.py`: `core30` + `hard15` task specifications, deterministic datasets, and programmatic verifiers (`verify_task`).
 - `expert_tier.py`: `expert15` (`v2.1`) task specifications, zero-hint SPA renderers, backend handlers, and verifiers.
+- `studio_tier.py`: `studio6` six ultra-hard professional HTML5 `<canvas>` CAD & illustration studios (multi-layer PCB obstacle router, Neuro-MRI GTV/OAR polygon contouring, 3-tier cloud topology whiteboard, metric architectural CAD & fire-egress studio, 632nm ray-tracing mirror CAD bench, and 3-layer industrial gauge vector studio) with deterministic geometric/raster IoU/ray-tracing verifiers.
 - `server.py`: Thread-safe multi-tenant `WebBenchServer` (`ThreadingHTTPServer`), server-side Pillow PNG `<canvas>` generators, `/` interactive catalog, and `/s/<sid>/api/_verify` HTTP evaluation endpoint.
 - `eval_webbench.py`: Unified multi-agent CLI harness supporting `MiniSkydive`, `Browser-Use`, and `BrowserCode` with opaque session isolation and sandboxed dummy file uploads.
 - `results.tsv`: Versioned multi-agent experiment ledger (`skydive_webbench/logs/` runtime traces are git-ignored).

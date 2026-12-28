@@ -414,10 +414,12 @@ def render_som_screenshot(
     *,
     max_marks: int = 120,
     font_size: int = 12,
+    use_canvas_ruler: bool = False,
 ) -> Image.Image:
     """Draw clean, color-coded Set-of-Mark `[bid]` badges on visible interactive elements.
 
-    Uses simple collision avoidance so adjacent tags do not completely obscure each other.
+    When `use_canvas_ruler=True`, also draws non-occluding 100px viewport-coordinate ticks
+    along the borders of large `<canvas>` surfaces so VLMs can pinpoint exact pixel coordinates.
     """
     img = screenshot.copy() if isinstance(screenshot, Image.Image) else Image.fromarray(screenshot).copy()
     if img.mode != "RGB":
@@ -506,6 +508,71 @@ def render_som_screenshot(
 
         draw.rectangle((lx, ly, lx + tw, ly + th), fill=color, outline=(255, 255, 255), width=1)
         draw.text((lx + 3 - tb[0], ly + 2 - tb[1]), label, font=font, fill=(255, 255, 255))
+
+    if use_canvas_ruler:
+        try:
+            ruler_font = ImageFont.load_default(size=10)
+        except TypeError:
+            ruler_font = font
+        for _bid, props in extra_element_properties.items():
+            if not props.get("is_canvas"):
+                continue
+            if float(props.get("visibility", 0.0) or 0.0) < 0.5:
+                continue
+            bbox = _normalize_bbox(props.get("bbox"))
+            if bbox is None:
+                continue
+            cx0, cy0, cw, ch = bbox
+            if cw < 200 or ch < 150:
+                continue
+            rx0 = max(0, min(width_img - 1, int(round(cx0))))
+            ry0 = max(0, min(height_img - 1, int(round(cy0))))
+            rx1 = max(rx0 + 1, min(width_img - 1, int(round(cx0 + cw))))
+            ry1 = max(ry0 + 1, min(height_img - 1, int(round(cy0 + ch))))
+
+            # Top X-axis viewport ticks every 50px (labelled every 100px)
+            first_x = ((rx0 + 49) // 50) * 50
+            for gx in range(first_x, rx1 + 1, 50):
+                is_major = (gx % 100 == 0)
+                tick_h = 6 if is_major else 3
+                draw.line((gx, ry0, gx, min(ry1, ry0 + tick_h)), fill=(56, 189, 248), width=1)
+                if is_major:
+                    lbl = str(gx)
+                    ltb = ruler_font.getbbox(lbl)
+                    lw = (ltb[2] - ltb[0]) + 4
+                    lh = (ltb[3] - ltb[1]) + 2
+                    tx = max(0, min(width_img - lw, gx - lw // 2))
+                    ty = ry0 + 6 if ry0 < lh + 4 else ry0 - lh - 1
+                    draw.rectangle((tx, ty, tx + lw, ty + lh), fill=(15, 23, 42), outline=(56, 189, 248), width=1)
+                    draw.text((tx + 2 - ltb[0], ty + 1 - ltb[1]), lbl, font=ruler_font, fill=(186, 230, 253))
+
+            # Left Y-axis viewport ticks every 50px (labelled every 100px)
+            first_y = ((ry0 + 49) // 50) * 50
+            for gy in range(first_y, ry1 + 1, 50):
+                is_major = (gy % 100 == 0)
+                tick_w = 6 if is_major else 3
+                draw.line((rx0, gy, min(rx1, rx0 + tick_w), gy), fill=(56, 189, 248), width=1)
+                if is_major:
+                    lbl = str(gy)
+                    ltb = ruler_font.getbbox(lbl)
+                    lw = (ltb[2] - ltb[0]) + 4
+                    lh = (ltb[3] - ltb[1]) + 2
+                    tx = rx0 + 6 if rx0 < lw + 4 else rx0 - lw - 1
+                    ty = max(0, min(height_img - lh, gy - lh // 2))
+                    draw.rectangle((tx, ty, tx + lw, ty + lh), fill=(15, 23, 42), outline=(56, 189, 248), width=1)
+                    draw.text((tx + 2 - ltb[0], ty + 1 - ltb[1]), lbl, font=ruler_font, fill=(186, 230, 253))
+
+            # Subtle 2px crosshair ticks at interior 100px grid intersections
+            start_ix = ((rx0 + 99) // 100) * 100
+            start_iy = ((ry0 + 99) // 100) * 100
+            for gx in range(start_ix, rx1, 100):
+                if gx <= rx0 + 12:
+                    continue
+                for gy in range(start_iy, ry1, 100):
+                    if gy <= ry0 + 12:
+                        continue
+                    draw.line((gx - 2, gy, gx + 2, gy), fill=(56, 189, 248), width=1)
+                    draw.line((gx, gy - 2, gx, gy + 2), fill=(56, 189, 248), width=1)
 
     return img
 
