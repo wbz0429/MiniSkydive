@@ -22,8 +22,15 @@ from skydive_agent.config import AppConfig, load_config
 
 
 def test_unified_config_and_rua_v8_bridge() -> None:
-    repo_cfg = Path(__file__).resolve().parents[1] / "config.toml"
-    cfg = load_config(repo_cfg)
+    import os
+
+    before_keys = set(os.environ.keys())
+    try:
+        repo_cfg = Path(__file__).resolve().parents[1] / "config.toml"
+        cfg = load_config(repo_cfg)
+    finally:
+        for added_k in set(os.environ.keys()) - before_keys:
+            os.environ.pop(added_k, None)
     assert cfg.browser.enabled is True
     assert cfg.browser.preset == "rua_v8"
     assert cfg.browser.auto_route_web_tasks is True
@@ -116,3 +123,52 @@ def test_8790_server_browser_endpoints_console_and_frame_mirroring(monkeypatch: 
         assert shot_res.status_code == 200
         assert shot_res.headers["content-type"] == "image/jpeg"
         assert len(shot_res.content) > 200
+
+        # 6. Native A2A Agent Card discovery & JSON-RPC message/send + tasks/get + tasks/cancel + SSE stream
+        card = client.get("/.well-known/agent.json").json()
+        assert card["name"] == "MiniSkydive"
+        assert any(s["id"] == "browser_canvas_rua_v8" for s in card["skills"])
+
+        rpc_res = client.post(
+            "/a2a",
+            json={
+                "jsonrpc": "2.0",
+                "id": "req-1",
+                "method": "message/send",
+                "params": {
+                    "id": "task-pcb-01",
+                    "contextId": "orch-session-1",
+                    "skillId": "browser_canvas_rua_v8",
+                    "message": {
+                        "role": "user",
+                        "parts": [{"kind": "text", "text": "Route all 3 PCB nets cleanly"}],
+                    },
+                },
+            },
+        ).json()
+        assert rpc_res["result"]["status"]["state"] == "completed"
+        assert "DRC-3NET-CLEAN-904" in rpc_res["result"]["artifacts"][0]["parts"][0]["text"]
+
+        get_res = client.post(
+            "/a2a",
+            json={"jsonrpc": "2.0", "id": "req-2", "method": "tasks/get", "params": {"id": "task-pcb-01"}},
+        ).json()
+        assert get_res["result"]["id"] == "task-pcb-01"
+
+        cancel_res = client.post(
+            "/a2a",
+            json={"jsonrpc": "2.0", "id": "req-3", "method": "tasks/cancel", "params": {"id": "task-pcb-01"}},
+        ).json()
+        assert cancel_res["result"]["status"]["state"] == "canceled"
+
+        # 7. Optional SKYDIVE_A2A_TOKEN Bearer auth enforcement
+        monkeypatch.setenv("SKYDIVE_A2A_TOKEN", "secret-a2a-99")
+        unauth = client.post("/a2a", json={"jsonrpc": "2.0", "id": 1, "method": "tasks/get", "params": {"id": "task-pcb-01"}})
+        assert unauth.status_code == 401
+        auth_ok = client.post(
+            "/a2a",
+            headers={"Authorization": "Bearer secret-a2a-99"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tasks/get", "params": {"id": "task-pcb-01"}},
+        )
+        assert auth_ok.status_code == 200
+

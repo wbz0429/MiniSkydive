@@ -33,6 +33,7 @@ from ..agent.runtime import SkyDiveRuntime
 from ..config import AppConfig, sanitize_ascii_field
 from ..context.history_store import HistoryStore
 from ..llm.realtime_bridge import resolve_realtime_provider
+from .a2a import A2ADispatcher
 from .console_ui import CONSOLE_HTML
 from .security import LocalOriginGuard
 from .skydive_session import SkydiveAppSession
@@ -165,6 +166,7 @@ def _is_loopback_request(req: Request) -> bool:
 def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None = None) -> Starlette:
     rt = runtime or SkyDiveRuntime(cfg)
     sessions = SessionManager(rt)
+    a2a = A2ADispatcher(sessions)
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
@@ -648,6 +650,9 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
 
     app = Starlette(
         routes=[
+            Route("/.well-known/agent.json", a2a.handle_agent_card, methods=["GET"]),
+            Route("/.well-known/agent-card.json", a2a.handle_agent_card, methods=["GET"]),
+            Route("/a2a", a2a.handle_rpc, methods=["POST"]),
             Route("/console", console_page, methods=["GET"]),
             Route("/phone", console_page, methods=["GET"]),
             Route("/health", health, methods=["GET"]),
