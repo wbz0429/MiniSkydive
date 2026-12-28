@@ -1180,7 +1180,8 @@ def test_mcp_stdio_subprocess_roundtrip() -> None:
         lines = [json.loads(ln) for ln in out.splitlines() if ln.strip()]
         assert [r["id"] for r in lines] == [10, 11, 12]
         assert lines[0]["result"]["serverInfo"]["name"] == SERVER_NAME
-        assert len(lines[1]["result"]["tools"]) == 4
+        assert len(lines[1]["result"]["tools"]) == 5
+        assert any(t["name"] == "browser_cua_task" for t in lines[1]["result"]["tools"])
         assert lines[2]["result"]["isError"] is False
     finally:
         if proc.poll() is None:
@@ -1239,7 +1240,7 @@ def test_issue25_windows_stdio_pipe_exits_cleanly_on_eof(monkeypatch) -> None:
     replies = [json.loads(ln) for ln in fake_out.getvalue().splitlines() if ln.strip()]
     assert len(replies) == 3
     assert replies[0]["id"] == 1 and replies[0]["result"]["serverInfo"]["name"] == SERVER_NAME
-    assert replies[1]["id"] == 2 and len(replies[1]["result"]["tools"]) == 4
+    assert replies[1]["id"] == 2 and len(replies[1]["result"]["tools"]) == 5
     assert replies[2]["id"] is None and replies[2]["error"]["code"] == -32700
 
 

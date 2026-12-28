@@ -209,6 +209,7 @@ class SkyDiveRuntime:
         self._hover_servo_completed_note: str = ""
         # Live fast-turn RTT telemetry (EMA in ms) for self-calibrated real-time anticipation
         self._ema_fast_ttft_ms: float = 0.0
+        self._browser_cua_active: bool = False
 
     @property
     def session_id(self) -> str:
@@ -384,6 +385,12 @@ class SkyDiveRuntime:
             "auto_capture_screen": self.cfg.agent.auto_capture_screen,
             "device_target": normalize_device_target(self.cfg.agent.device_target),
             "executor": type(self.executor).__name__,
+            "browser_cua": {
+                "enabled": bool(self.cfg.browser.enabled),
+                "preset": self.cfg.browser.preset,
+                "headless": bool(self.cfg.browser.headless),
+                "active": bool(self._browser_cua_active),
+            },
             "permissions": self._check_permissions(),
             "context": self.memory.stats(),
             "last_reflection": self._last_reflection.model_dump() if self._last_reflection else None,
@@ -743,6 +750,8 @@ class SkyDiveRuntime:
         text = partial_text.strip()
         if not self.cfg.agent.early_action_on_partial or not text:
             return {"status": "skipped", "reason": "disabled_or_empty"}
+        if self._resolved_target() == "browser":
+            return {"status": "skipped", "reason": "browser_waits_for_utterance"}
 
         # 1. Immediate overlay clear or app/site open.
         instant_cmd = (
@@ -1442,6 +1451,130 @@ class SkyDiveRuntime:
             return 1.0
 
     # ------------------------------------------------------------ core loop
+    async def _run_browser_cua_goal(self, goal: str, *, source: str) -> dict[str, Any]:
+        """Execute a web or precision `<canvas>` task in-process via unified `RUA v8` Browser-CUA."""
+        import base64 as _b64
+
+        from ..browser_cua.service_bridge import run_unified_browser_task
+
+        self._tasks_processed += 1
+        self._user_request_count += 1
+        self._plan_epoch += 1
+        self._browser_cua_active = True
+        await self._emit("task.started", goal=goal, source=source, engine="browser_cua")
+
+        loop = asyncio.get_running_loop()
+        step_records: list[dict[str, Any]] = []
+
+        async def _push_step_ui(ev_type: str, payload: dict[str, Any]) -> None:
+            if ev_type == "observation":
+                raw_b64 = str(payload.get("jpeg_b64") or "")
+                if raw_b64:
+                    try:
+                        img_bytes = _b64.b64decode(raw_b64)
+                        w = int(payload.get("width") or 1280)
+                        h = int(payload.get("height") or 720)
+                        st_n = int(payload.get("step") or 0)
+                        self.update_frame(img_bytes, w, h, label=f"rua_step_{st_n}")
+                    except Exception:
+                        pass
+            elif ev_type == "step_action":
+                st_n = int(payload.get("step") or 1)
+                brain = str(payload.get("brain") or "S1")
+                act_inline = str(payload.get("action") or "").replace("\n", " ; ")
+                thought = str(payload.get("thought") or "")
+                raw_desc = f"[{brain}] {act_inline}"
+                cmd = ActionCommand(verb="caption", args={"text": f"RUA {brain} · Step {st_n}: {act_inline[:76]}", "ttl": 8000}, raw=raw_desc)
+                await self._emit("action.emit", step=st_n, raw=raw_desc, verb="browser_cua", args={"brain": brain, "action": act_inline, "thought": thought})
+                try:
+                    res_cap = await self.executor.execute(cmd, self._latest_frame)
+                    await self._emit("action.result", step=st_n, **res_cap.to_dict())
+                except Exception:
+                    pass
+                step_records.append(
+                    {
+                        "step": st_n,
+                        "brain": brain,
+                        "url": payload.get("url", ""),
+                        "action": act_inline,
+                        "thought": thought,
+                        "s2_verdict": payload.get("s2_verdict", ""),
+                    }
+                )
+
+        def _thread_on_event(ev_type: str, payload: dict[str, Any]) -> None:
+            try:
+                asyncio.run_coroutine_threadsafe(_push_step_ui(ev_type, payload), loop)
+            except Exception:
+                pass
+
+        def _is_cancelled() -> bool:
+            return self._cancel_event.is_set() or self._live_speech_event.is_set()
+
+        try:
+            trace_dir = str(self.history.session_dir / "browser_traces")
+            ep = await asyncio.to_thread(
+                run_unified_browser_task,
+                self.cfg,
+                goal=goal,
+                trace_dir=trace_dir,
+                cancel_check=_is_cancelled,
+                on_event=_thread_on_event,
+            )
+            await asyncio.sleep(0.05)  # flush queued UI frame/action callbacks
+            was_stopped = _is_cancelled() or ep.final_result.startswith("Stopped by user")
+            final_status = "stopped" if was_stopped else ("error" if ep.error else "completed")
+            reply_txt = (ep.final_result or "").strip()
+            if reply_txt and not was_stopped:
+                say_cmd = ActionCommand(verb="say", args={"text": reply_txt[:600]}, raw=f"say {reply_txt[:200]!r}")
+                try:
+                    await self.executor.execute(say_cmd, self._latest_frame)
+                except Exception:
+                    pass
+                await self._emit("assistant.reply", step=max(1, ep.num_steps), source="browser_cua", text=reply_txt)
+
+            # Persist outcome into unified session memory so follow-up voice/text queries remember it
+            self.memory.append_user(f"[BROWSER_CUA TASK] {goal}", frame=self._latest_frame, tag="browser_cua_user")
+            self.memory.append_assistant(
+                f"Completed in {ep.num_steps} steps (S2 calls={ep.s2_calls}). Result: {reply_txt[:1200]}",
+                tag="browser_cua_done",
+            )
+            await self._emit("task.completed", status=final_status, goal=goal, total_steps=ep.num_steps, final_result=reply_txt)
+            return {
+                "status": final_status,
+                "engine": "browser_cua",
+                "preset": self.cfg.browser.preset,
+                "goal": goal,
+                "final_result": reply_txt,
+                "total_steps": ep.num_steps,
+                "s2_calls": ep.s2_calls,
+                "duration_seconds": ep.duration_seconds,
+                "visited_urls": ep.visited_urls,
+                "history_file": str(self.history.history_path),
+                "steps": step_records or ep.step_traces,
+                "context": self.memory.stats(),
+            }
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await self._emit("error", message=str(exc), goal=goal, step=len(step_records))
+            await self._emit("task.completed", status="error", goal=goal, total_steps=len(step_records))
+            return {
+                "status": "error",
+                "engine": "browser_cua",
+                "goal": goal,
+                "total_steps": len(step_records),
+                "error": str(exc),
+                "history_file": str(self.history.history_path),
+                "steps": step_records,
+                "context": self.memory.stats(),
+            }
+        finally:
+            self._browser_cua_active = False
+            self.last_action_finished_at = time.monotonic()
+            self._state = "idle"
+            self._current_goal = None
+
     async def _run_goal(
         self,
         goal: str,
@@ -1455,6 +1588,11 @@ class SkyDiveRuntime:
         # Short utterances often reach final ASR without an intermediate partial.
         # Use the same clear grammar without needing a frame or model request.
         instant_clear = None if proactive_watch or early_partial else match_instant_clear(goal)
+        if not proactive_watch and not early_partial and instant_clear is None:
+            from ..browser_cua.service_bridge import should_auto_route_browser_cua
+
+            if should_auto_route_browser_cua(goal, self.cfg):
+                return await self._run_browser_cua_goal(goal, source=source)
         if not instant_clear and not self._server_len_checked:
             self._server_len_checked = True
             if hasattr(self.llm, "detect_max_model_len"):

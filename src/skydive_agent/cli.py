@@ -51,8 +51,8 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--live", action="store_true", help="Force real device executor (macOS / Windows / Android)")
     s.add_argument(
         "--target",
-        choices=["auto", "macos", "windows", "linux", "android", "phone"],
-        help="Control target device: auto (host OS), macos, windows, linux, or android/phone (ADB)",
+        choices=["auto", "macos", "windows", "linux", "android", "phone", "browser", "web"],
+        help="Control target device: auto (host OS), macos, windows, linux, android/phone (ADB), or browser (RUA v8)",
     )
     s.add_argument("--adb-serial", help="Specific Android ADB serial (e.g. emulator-5554 or 192.168.1.20:5555)")
 
@@ -75,6 +75,14 @@ def main(argv: list[str] | None = None) -> None:
     sm.add_argument("--config", default="config.toml")
     sm.add_argument("--text", default="Click the Search Box and type hello world")
     sm.add_argument("--max-steps", type=int, default=2)
+
+    br = sub.add_parser("browser", help="Run a high-precision RUA v8 Browser & Canvas task directly using unified config")
+    br.add_argument("goal", help="Natural-language web or canvas drawing task")
+    br.add_argument("--config", default="config.toml")
+    br.add_argument("--url", default="", help="Optional starting URL")
+    br.add_argument("--headless", action="store_true", help="Run headless without opening a visible browser window")
+    br.add_argument("--visible", action="store_true", help="Force visible Chromium window with glowing MiniSkydive AI cursor")
+    br.add_argument("--max-steps", type=int, default=24)
 
     args = parser.parse_args(argv)
 
@@ -112,7 +120,7 @@ def main(argv: list[str] | None = None) -> None:
         elif args.live:
             cfg.agent.dry_run = False
         if args.target:
-            cfg.agent.device_target = "android" if args.target == "phone" else args.target
+            cfg.agent.device_target = "android" if args.target == "phone" else ("browser" if args.target == "web" else args.target)
         if args.adb_serial:
             cfg.agent.adb_serial = args.adb_serial
         if cfg.vad.backend.strip().lower() == "silero":
@@ -179,6 +187,32 @@ def main(argv: list[str] | None = None) -> None:
             await rt.aclose()
 
         asyncio.run(_smoke())
+        return
+
+    if args.cmd == "browser":
+        from pathlib import Path
+        from .browser_cua.service_bridge import run_unified_browser_task
+
+        cfg_arg = args.config if (args.config != "config.toml" or Path(args.config).is_file()) else None
+        cfg = load_config(cfg_arg)
+        cfg.agent.dry_run = False
+        hd_override: bool | None = True if args.headless else (False if args.visible else None)
+        ep = run_unified_browser_task(
+            cfg,
+            goal=args.goal,
+            initial_url=args.url or None,
+            headless=hd_override,
+            max_steps=args.max_steps,
+            on_event=lambda ev, d: print(
+                f"[RUA {d.get('brain','S1')} step={d.get('step')}] {str(d.get('action','')).replace(chr(10), ' ; ')}",
+                flush=True,
+            )
+            if ev == "step_action"
+            else None,
+        )
+        print("\n=== RUA v8 BROWSER RESULT ===", flush=True)
+        print(ep.final_result, flush=True)
+        return
 
 
 if __name__ == "__main__":

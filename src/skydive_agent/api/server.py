@@ -192,6 +192,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             {
                 "url": rt.cfg.llm.base_url,
                 "model": rt.cfg.llm.model,
+                "s2_model": rt.cfg.llm.reflect_model or rt.cfg.llm.model,
                 "has_token": bool(rt.cfg.llm.api_key()),
                 "asr_has_token": bool(rt.cfg.asr.api_key()),
                 "virtual_cursor": bool(rt.cfg.agent.virtual_cursor),
@@ -202,6 +203,14 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                     "model": rt.cfg.llm.model,
                     "has_api_key": bool(rt.cfg.llm.api_key()),
                     "realtime_provider": resolve_realtime_provider(rt.cfg.llm),
+                },
+                "browser": {
+                    "enabled": bool(rt.cfg.browser.enabled),
+                    "preset": rt.cfg.browser.preset,
+                    "headless": bool(rt.cfg.browser.headless),
+                    "show_virtual_cursor": bool(rt.cfg.browser.show_virtual_cursor),
+                    "auto_route_web_tasks": bool(rt.cfg.browser.auto_route_web_tasks),
+                    "cdp_url": rt.cfg.browser.cdp_url,
                 },
                 "asr": {
                     "mode": rt.cfg.asr.mode,
@@ -261,9 +270,20 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             cap_in["max_edge"] = body.get("watch_max_edge")
         if "jpeg_quality" not in cap_in and body.get("jpeg_quality") is not None:
             cap_in["jpeg_quality"] = body.get("jpeg_quality")
+        brw_in = dict(body.get("browser")) if isinstance(body.get("browser"), dict) else {}
 
         all_rts = [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]
         for r in all_rts:
+            if isinstance(brw_in.get("headless"), bool):
+                r.cfg.browser.headless = brw_in["headless"]
+            if isinstance(brw_in.get("show_virtual_cursor"), bool):
+                r.cfg.browser.show_virtual_cursor = brw_in["show_virtual_cursor"]
+            if isinstance(brw_in.get("auto_route_web_tasks"), bool):
+                r.cfg.browser.auto_route_web_tasks = brw_in["auto_route_web_tasks"]
+            if isinstance(brw_in.get("preset"), str) and brw_in["preset"].strip():
+                r.cfg.browser.preset = brw_in["preset"].strip()
+            if isinstance(brw_in.get("cdp_url"), str):
+                r.cfg.browser.cdp_url = brw_in["cdp_url"].strip()
             if isinstance(vcur_in, bool):
                 r.cfg.agent.virtual_cursor = vcur_in
             if cap_in.get("max_edge") is not None:
@@ -512,7 +532,9 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             val = body["device_target"].strip().lower()
             if val == "phone":
                 val = "android"
-            if val in ("auto", "macos", "windows", "linux", "android"):
+            elif val in ("web", "browser_cua", "rua"):
+                val = "browser"
+            if val in ("auto", "macos", "windows", "linux", "android", "browser"):
                 rt.cfg.agent.device_target = val
         if "adb_serial" in body and isinstance(body["adb_serial"], str):
             rt.cfg.agent.adb_serial = body["adb_serial"].strip()
@@ -531,9 +553,17 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         return await get_device(req)
 
     async def device_screenshot(_req: Request) -> Response:
-        # Serve live JPEG from the active device target (Phone via ADB, Windows, or macOS)
+        # 1. If any session is actively running RUA v8 Browser-CUA (or set to browser target) with a live frame, mirror it!
         for sess in list(sessions._app_sessions.values()):
-            if sess._resolved_target() != "android" and sess.latest_app_frame is not None:
+            s_rt = sess.runtime
+            if (s_rt._browser_cua_active or s_rt._resolved_target() == "browser") and s_rt.latest_frame is not None:
+                return Response(s_rt.latest_frame.jpeg_bytes, media_type="image/jpeg")
+        if (rt._browser_cua_active or rt._resolved_target() == "browser") and rt.latest_frame is not None:
+            return Response(rt.latest_frame.jpeg_bytes, media_type="image/jpeg")
+
+        # 2. Serve live JPEG from the active device target (Phone via ADB, Windows, or macOS)
+        for sess in list(sessions._app_sessions.values()):
+            if sess._resolved_target() not in ("android", "browser") and sess.latest_app_frame is not None:
                 return Response(sess.latest_app_frame.jpeg_bytes, media_type="image/jpeg")
         try:
             frame = await asyncio.to_thread(
@@ -591,6 +621,31 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             asyncio.get_running_loop().call_later(0.08, _terminate)
         return JSONResponse({"ok": True, "shutting_down": True})
 
+    async def browser_presets(_req: Request) -> JSONResponse:
+        from ..browser_cua.service_bridge import get_studio_playground_presets
+
+        presets = await asyncio.to_thread(get_studio_playground_presets)
+        return JSONResponse({"ok": True, "presets": presets})
+
+    async def browser_run(req: Request) -> JSONResponse:
+        body = await req.json()
+        target = sessions.get(_extract_session_id(req, body))
+        goal = str(body.get("goal") or body.get("text") or "").strip()
+        if not goal:
+            return JSONResponse({"error": "missing non-empty goal"}, status_code=400)
+        url = str(body.get("url") or "").strip()
+        if url and url not in goal:
+            goal = f"Starting URL: {url}\n\n{goal}"
+        if isinstance(body.get("headless"), bool):
+            target.cfg.browser.headless = body["headless"]
+        wait = bool(body.get("wait", True))
+        if not goal.lower().startswith(("[browser]", "starting url:")):
+            goal = f"[browser] {goal}"
+        result = await target.submit_text(goal, source="browser_api", wait=wait)
+        if isinstance(result, dict):
+            result.setdefault("session_id", target.session_id)
+        return JSONResponse(result)
+
     app = Starlette(
         routes=[
             Route("/console", console_page, methods=["GET"]),
@@ -600,6 +655,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             Route("/v1/device", get_device, methods=["GET"]),
             Route("/v1/device", set_device, methods=["POST"]),
             Route("/v1/device/screenshot.jpg", device_screenshot, methods=["GET"]),
+            Route("/v1/browser/presets", browser_presets, methods=["GET"]),
+            Route("/v1/browser/run", browser_run, methods=["POST"]),
             Route("/v1/config", get_config, methods=["GET"]),
             Route("/v1/config", update_config, methods=["POST"]),
             Route("/v1/sessions", list_sessions, methods=["GET"]),

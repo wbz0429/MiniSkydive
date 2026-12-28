@@ -212,6 +212,26 @@ class AgentConfig:
 
 
 @dataclass
+class BrowserConfig:
+    """Unified in-process RUA v8 Browser & Canvas CUA executor configuration."""
+
+    enabled: bool = True
+    preset: str = "rua_v8"
+    headless: bool = False
+    show_virtual_cursor: bool = True
+    persistent_profile: bool = True
+    profile_dir: str = ""
+    cdp_url: str = ""
+    proxy_url: str = ""
+    search_engine: str = "brave"
+    max_steps: int = 24
+    task_timeout_s: float = 600.0
+    s1_reasoning_effort: str = "low"
+    s2_reasoning_effort: str = "high"
+    auto_route_web_tasks: bool = False
+
+
+@dataclass
 class AppConfig:
     server: ServerConfig = field(default_factory=ServerConfig)
     llm: LLMConfig = field(default_factory=LLMConfig)
@@ -219,6 +239,7 @@ class AppConfig:
     vad: VADConfig = field(default_factory=VADConfig)
     asr: ASRConfig = field(default_factory=ASRConfig)
     agent: AgentConfig = field(default_factory=AgentConfig)
+    browser: BrowserConfig = field(default_factory=BrowserConfig)
 
 
 def _apply_section(target: Any, data: dict[str, Any]) -> None:
@@ -261,7 +282,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         _load_local_env(p.parent / ".env.local")
         with p.open("rb") as fh:
             raw = tomllib.load(fh)
-        for sec in ("server", "llm", "context", "vad", "asr", "agent"):
+        for sec in ("server", "llm", "context", "vad", "asr", "agent", "browser"):
             if isinstance(raw.get(sec), dict):
                 _apply_section(getattr(cfg, sec), raw[sec])
         # Resolve relative runs_dir safely: never write inside a signed/read-only `.app` bundle or read-only DMG!
@@ -327,4 +348,12 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         cfg.agent.adb_serial = v.strip()
     if v := os.environ.get("SKYDIVE_ADB_PATH"):
         cfg.agent.adb_path = v.strip()
+    if v := os.environ.get("SKYDIVE_BROWSER_HEADLESS"):
+        cfg.browser.headless = v.lower() in {"1", "true", "yes", "on"}
+    if v := os.environ.get("SKYDIVE_BROWSER_CDP_URL"):
+        cfg.browser.cdp_url = v.strip()
+    if v := (os.environ.get("SKYDIVE_BROWSER_PROXY") or os.environ.get("BU_PROXY")):
+        cfg.browser.proxy_url = v.strip()
+    if not cfg.browser.profile_dir:
+        cfg.browser.profile_dir = str((_default_user_data_dir() / "browser_profile").resolve())
     return cfg

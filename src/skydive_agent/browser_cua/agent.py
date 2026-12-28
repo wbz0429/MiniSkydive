@@ -44,7 +44,7 @@ EXTENDED_ACTION_DOCS = BASIC_ACTION_DOCS + """
 - drag_and_drop(from_bid: str, to_bid: str) — drag element to target drop zone
 - mouse_click(x: float, y: float) — click exact viewport pixel coordinates @(x,y) when bid click fails or targeting a <canvas>/slider position
 - mouse_drag(from_x: float, from_y: float, to_x: float, to_y: float) — smooth pointer drag between viewport coordinates
-- mouse_stroke(x1: float, y1: float, x2: float, y2: float, ...) — draw a continuous multi-waypoint polyline/freehand stroke across viewport coordinates (presses at (x1,y1), glides smoothly through all intermediate (x,y) waypoints, releases at last point; close a polygon by repeating (x1,y1) at the end)
+- mouse_stroke(x1: float, y1: float, x2: float, y2: float, ...) — draw a continuous multi-waypoint polyline/freehand stroke across viewport coordinates (presses at (x1,y1), glides smoothly through all intermediate (x,y) waypoints, releases at last point; use 6–14 key vertices for closed polygons/contours and repeat (x1,y1) at the end to close)
 - keyboard_press(key: str) — press key globally (e.g. 'Enter', 'Escape', 'Tab', 'ArrowDown', 'Backspace')
 - keyboard_type(text: str) — type text into currently focused control (useful for custom comboboxes/date inputs)
 - go_back() — browser Back button

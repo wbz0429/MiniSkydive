@@ -14,7 +14,7 @@ allowed_hosts = []
 [llm]
 dialect = "deepseek"
 base_url = "http://127.0.0.1:8000/v1"
-model = "your-vision-model"
+model = "deepseek-v4-1-flash-1214"
 api_key_env = "SKYDIVE_API_TOKEN"
 timeout_s = 60.0
 action_max_tokens = 512
@@ -102,3 +102,16 @@ early_action_max_per_utterance = 5
 allow_slow_bash = true
 slow_bash_timeout_s = 30.0
 slow_max_tool_rounds = 12
+
+[browser]
+# Unified in-process RUA v8 High-Precision Browser & Canvas CUA Engine (shares [llm] & Esc/voice stop)
+enabled = true
+preset = "rua_v8"
+headless = false
+show_virtual_cursor = true
+persistent_profile = true
+auto_route_web_tasks = true
+max_steps = 24
+task_timeout_s = 600.0
+s1_reasoning_effort = "low"
+s2_reasoning_effort = "high"

@@ -151,6 +151,24 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "browser_cua_task",
+        "description": (
+            "Execute a complex multi-step web or precision <canvas>/CAD drawing task autonomously using "
+            "MiniSkydive's unified RUA v8 Dual-Brain Browser-CUA engine (canvas SoM coordinate ruler, "
+            "continuous mouse_stroke, SPA evidence ledger, run_calc, and zero-trust S2 verification)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "goal": {"type": "string", "description": "Complete natural-language web or canvas task goal."},
+                "url": {"type": "string", "description": "Optional initial URL to open."},
+                "headless": {"type": "boolean", "default": True, "description": "Run headless (default true) or visible window (false)."},
+                "max_steps": {"type": "integer", "default": 24},
+            },
+            "required": ["goal"],
+        },
+    },
 ]
 
 
@@ -326,6 +344,34 @@ class SkydiveMCPServer:
                         return {"content": [{"type": "text", "text": resp.text}], "isError": resp.status_code >= 400}
                     resp = await client.post(f"{base}/v1/input/text", json={"text": goal, "wait": True})
                     return {"content": [{"type": "text", "text": resp.text}], "isError": resp.status_code >= 400}
+
+            if name == "browser_cua_task":
+                from .browser_cua.service_bridge import run_unified_browser_task
+                from .config import load_config
+
+                goal = str(args.get("goal") or "").strip()
+                if not goal:
+                    return {"content": [{"type": "text", "text": "Missing required `goal`."}], "isError": True}
+                cfg_path = Path(__file__).resolve().parents[2] / "config.toml"
+                app_cfg = load_config(cfg_path if cfg_path.is_file() else None)
+                app_cfg.agent.dry_run = False
+                ep = await asyncio.to_thread(
+                    run_unified_browser_task,
+                    app_cfg,
+                    goal=goal,
+                    initial_url=str(args.get("url") or "").strip() or None,
+                    headless=bool(args.get("headless", True)),
+                    max_steps=int(args.get("max_steps", 24)),
+                )
+                content: list[dict[str, Any]] = [
+                    {
+                        "type": "text",
+                        "text": f"Completed in {ep.num_steps} steps (S2 calls={ep.s2_calls}, {ep.duration_seconds}s):\n{ep.final_result}",
+                    }
+                ]
+                if ep.screenshots_b64:
+                    content.append({"type": "image", "data": ep.screenshots_b64[-1], "mimeType": "image/jpeg"})
+                return {"content": content, "isError": bool(ep.error)}
 
             return {"content": [{"type": "text", "text": f"Unknown tool: {name}"}], "isError": True}
         except Exception as exc:

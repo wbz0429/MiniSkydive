@@ -727,8 +727,10 @@ def capture_macos_screen(*, max_edge: int = 896, jpeg_quality: int = 65, seq: in
 
 
 def normalize_device_target(target: str = "auto", *, platform_override: str | None = None) -> str:
-    """Resolve configured target (`auto` | `macos` | `windows` | `linux` | `android` | `phone`) to canonical backend."""
+    """Resolve configured target (`auto` | `macos` | `windows` | `linux` | `android` | `browser`) to canonical backend."""
     t = (target or "auto").strip().lower()
+    if t in ("browser", "web", "browser_cua", "rua"):
+        return "browser"
     if t in ("android", "phone", "mobile", "adb"):
         return "android"
     if t in ("windows", "win", "win32"):
@@ -753,10 +755,12 @@ def make_platform_executor(
     adb_serial: str = "",
     adb_path: str = "adb",
 ) -> ActionExecutor:
-    """Instantiate the appropriate `ActionExecutor` for macOS, Windows, Linux, or Android Phone."""
+    """Instantiate the appropriate `ActionExecutor` for macOS, Windows, Linux, Android, or Browser."""
     if dry_run:
         return DryRunExecutor()
     resolved = normalize_device_target(target)
+    if resolved == "browser":
+        return DryRunExecutor()
     if resolved == "android":
         from .android_executor import AndroidExecutor
 
@@ -783,6 +787,17 @@ def capture_platform_screen(
 ) -> ScreenFrame:
     """Capture a screenshot from the resolved target device (macOS, Windows, Linux, or Android Phone via ADB)."""
     resolved = normalize_device_target(target)
+    if resolved == "browser":
+        from PIL import ImageDraw
+
+        im = Image.new("RGB", (1280, 720), (9, 14, 26))
+        drw = ImageDraw.Draw(im)
+        drw.rectangle([28, 28, 1252, 692], outline=(30, 41, 59), width=2)
+        drw.text((64, 72), "MiniSkydive RUA v8 · Unified Browser & Canvas Engine Ready", fill=(56, 189, 248))
+        drw.text((64, 108), "Speak or type a web/drawing task (or pick a 1-click Studio preset) to launch live execution.", fill=(148, 163, 184))
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=max(40, min(95, jpeg_quality)))
+        return ScreenFrame(jpeg_bytes=buf.getvalue(), width=1280, height=720, ts=time.time(), seq=seq)
     if resolved == "android":
         from .android_executor import capture_android_screen
 
@@ -812,6 +827,14 @@ def check_platform_permissions(
 ) -> dict[str, Any]:
     """Check screen/input permissions and display geometry for macOS, Windows, Linux, or Android Phone."""
     resolved = normalize_device_target(target)
+    if resolved == "browser":
+        return {
+            "ok": True,
+            "platform": "browser",
+            "preset": "rua_v8",
+            "screen_capture": True,
+            "accessibility": True,
+        }
     if resolved == "android":
         from .android_executor import check_android_permissions
 

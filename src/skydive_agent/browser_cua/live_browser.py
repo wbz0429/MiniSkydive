@@ -601,6 +601,9 @@ class LiveBrowserRunner:
         viewport_height: int = 720,
         record_video_dir: str | None = None,
         show_virtual_cursor: bool = False,
+        user_data_dir: str | None = None,
+        cdp_url: str | None = None,
+        keep_open_on_finish: bool = False,
         initial_url: str = "about:blank",
         search_engine: str = "brave",
         agent_factory: Any = None,
@@ -616,6 +619,9 @@ class LiveBrowserRunner:
         self.viewport_height = viewport_height
         self.record_video_dir = record_video_dir
         self.show_virtual_cursor = show_virtual_cursor
+        self.user_data_dir = user_data_dir
+        self.cdp_url = (cdp_url or "").strip()
+        self.keep_open_on_finish = keep_open_on_finish
         self.initial_url = initial_url
         self.search_engine = search_engine
         self.agent_factory = agent_factory
@@ -636,6 +642,8 @@ class LiveBrowserRunner:
         goal: str,
         max_steps: int | None = None,
         max_wall_seconds: float | None = None,
+        cancel_check: Any = None,
+        on_event: Any = None,
     ) -> LiveEpisodeResult:
         """Run one complete live-web episode synchronously (safe for ThreadPool/ProcessPool)."""
         from playwright.sync_api import sync_playwright
@@ -1349,28 +1357,52 @@ class LiveBrowserRunner:
                         "bypass": "127.0.0.1,localhost",
                     }
 
-                browser = p.chromium.launch(**launch_kwargs)
-                ver = browser.version or "134.0.0.0"
-                matched_ua = (
-                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                    f"AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{ver} Safari/537.36"
-                )
-                ctx_kwargs: dict[str, Any] = {
-                    "viewport": {"width": self.viewport_width, "height": self.viewport_height},
-                    "user_agent": matched_ua,
-                    "locale": "en-US",
-                    "timezone_id": "America/Los_Angeles",
-                    "ignore_https_errors": True,
-                }
-                if self.record_video_dir:
-                    Path(self.record_video_dir).mkdir(parents=True, exist_ok=True)
-                    ctx_kwargs["record_video_dir"] = self.record_video_dir
-                    ctx_kwargs["record_video_size"] = {
-                        "width": self.viewport_width,
-                        "height": self.viewport_height,
+                browser: Any = None
+                context: Any = None
+                attached_cdp = False
+                if self.cdp_url:
+                    browser = p.chromium.connect_over_cdp(self.cdp_url)
+                    attached_cdp = True
+                    context = browser.contexts[0] if browser.contexts else browser.new_context(
+                        viewport={"width": self.viewport_width, "height": self.viewport_height}
+                    )
+                else:
+                    matched_ua = (
+                        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+                    )
+                    ctx_kwargs: dict[str, Any] = {
+                        "viewport": {"width": self.viewport_width, "height": self.viewport_height},
+                        "user_agent": matched_ua,
+                        "locale": "en-US",
+                        "timezone_id": "America/Los_Angeles",
+                        "ignore_https_errors": True,
                     }
-
-                context = browser.new_context(**ctx_kwargs)
+                    if self.record_video_dir:
+                        Path(self.record_video_dir).mkdir(parents=True, exist_ok=True)
+                        ctx_kwargs["record_video_dir"] = self.record_video_dir
+                        ctx_kwargs["record_video_size"] = {
+                            "width": self.viewport_width,
+                            "height": self.viewport_height,
+                        }
+                    if self.user_data_dir and not self.record_video_dir:
+                        try:
+                            Path(self.user_data_dir).mkdir(parents=True, exist_ok=True)
+                            context = p.chromium.launch_persistent_context(
+                                self.user_data_dir,
+                                **launch_kwargs,
+                                **ctx_kwargs,
+                            )
+                        except Exception:
+                            context = None
+                    if context is None:
+                        browser = p.chromium.launch(**launch_kwargs)
+                        ver = browser.version or "134.0.0.0"
+                        ctx_kwargs["user_agent"] = (
+                            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                            f"AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{ver} Safari/537.36"
+                        )
+                        context = browser.new_context(**ctx_kwargs)
 
                 def _record_url(u: str) -> None:
                     if u and u != "about:blank" and (not visited_urls or visited_urls[-1] != u):
@@ -1395,11 +1427,11 @@ class LiveBrowserRunner:
 
                 context.on("page", _on_new_page)
 
-                first_page = context.new_page()
+                first_page = context.pages[0] if (self.user_data_dir and not attached_cdp and context.pages) else context.new_page()
                 if first_page not in pages:
                     pages.append(first_page)
                     _attach_nav_tracker(first_page)
-                active_idx = 0
+                active_idx = pages.index(first_page)
 
                 if self.initial_url and self.initial_url != "about:blank":
                     try:
@@ -1408,8 +1440,25 @@ class LiveBrowserRunner:
                     except Exception as exc:
                         last_error = f"Initial navigation error: {exc}"
 
+                def _is_cancelled() -> bool:
+                    try:
+                        return bool(callable(cancel_check) and cancel_check())
+                    except Exception:
+                        return False
+
+                def _emit_cb(ev_type: str, payload: dict[str, Any]) -> None:
+                    if callable(on_event):
+                        try:
+                            on_event(ev_type, payload)
+                        except Exception:
+                            pass
+
                 wall_budget_hit = False
+                cancelled_hit = False
                 for step_num in range(1, step_limit + 1):
+                    if _is_cancelled():
+                        cancelled_hit = True
+                        break
                     if max_wall_seconds and (time.perf_counter() - t0) > max_wall_seconds:
                         wall_budget_hit = True
                         break
@@ -1421,18 +1470,47 @@ class LiveBrowserRunner:
                         if not captcha_reason_ever:
                             captcha_reason_ever = cap_reason
                     if shot_img is not None:
-                        screenshots_b64.append(_encode_screenshot_b64(shot_img))
+                        b64_frame = _encode_screenshot_b64(shot_img)
+                        screenshots_b64.append(b64_frame)
+                        _emit_cb(
+                            "observation",
+                            {
+                                "step": step_num,
+                                "url": str(obs.get("url") or ""),
+                                "jpeg_b64": b64_frame,
+                                "width": shot_img.width,
+                                "height": shot_img.height,
+                            },
+                        )
+
+                    if _is_cancelled():
+                        cancelled_hit = True
+                        break
 
                     # Clear one-shot extracted text after feeding it into this observation
                     pending_page_text = ""
 
                     _hud_set_status(page, f"MiniSkydive RUA · Step {step_num}/{step_limit} · Reasoning...", "#38bdf8")
                     action_str, info = agent.act(obs)
+                    if _is_cancelled():
+                        cancelled_hit = True
+                        break
                     last_trace = agent.traces[-1] if agent.traces else None
                     brain_tag = str(info.get("brain", "S1"))
                     act_short = action_str.replace("\n", " ; ")[:68]
                     badge_col = "#a855f7" if "S2" in brain_tag else "#22c55e"
                     _hud_set_status(page, f"[{brain_tag}] Step {step_num}: {act_short}", badge_col)
+                    _emit_cb(
+                        "step_action",
+                        {
+                            "step": step_num,
+                            "brain": brain_tag,
+                            "url": str(obs.get("url") or ""),
+                            "action": action_str,
+                            "thought": (last_trace.thought if last_trace else "")[:300],
+                            "s2_verdict": str(info.get("s2_verdict") or ""),
+                        },
+                    )
                     steps_log.append(
                         f"Step {step_num} [{brain_tag}] URL={obs['url']} | "
                         f"Action: {action_str.replace(chr(10), ' ; ')} | "
@@ -1444,6 +1522,9 @@ class LiveBrowserRunner:
                     terminated = False
                     sub_calls = [c.strip() for c in action_str.splitlines() if c.strip()]
                     for sub_idx, sub_call in enumerate(sub_calls):
+                        if _is_cancelled():
+                            cancelled_hit = True
+                            break
                         page = _prune_pages()
                         pre_url = page.url or ""
                         pre_dialogs = 0
@@ -1511,12 +1592,26 @@ class LiveBrowserRunner:
                             fin_png = fin_page.screenshot(type="png", timeout=10000)
                             _hud_set_visible(fin_page, True)
                             fin_img = Image.open(io.BytesIO(fin_png)).convert("RGB")
-                            screenshots_b64.append(_encode_screenshot_b64(fin_img))
+                            fin_b64 = _encode_screenshot_b64(fin_img)
+                            screenshots_b64.append(fin_b64)
+                            _emit_cb(
+                                "observation",
+                                {
+                                    "step": step_num,
+                                    "url": str(fin_page.url or ""),
+                                    "jpeg_b64": fin_b64,
+                                    "width": fin_img.width,
+                                    "height": fin_img.height,
+                                    "final": True,
+                                },
+                            )
                         except Exception:
                             pass
                         break
 
-                if not final_result:
+                if cancelled_hit and not final_result:
+                    final_result = "Stopped by user (Esc / voice interrupt)."
+                elif not final_result:
                     # Reached step/wall budget without calling send_msg_to_user — summarize verified memory
                     budget = f"wall-clock budget ({max_wall_seconds:.0f}s)" if wall_budget_hit else f"max_steps ({step_limit})"
                     final_result = (
@@ -1524,7 +1619,10 @@ class LiveBrowserRunner:
                         f"Working memory: {agent.working_memory or '(empty)'}"
                     )
 
-                if self.record_video_dir:
+                if attached_cdp:
+                    # Never close user's external Chrome when attached via CDP; only close temporary tab if we opened one
+                    pass
+                elif self.record_video_dir:
                     try:
                         vid = pages[0].video if pages else None
                         context.close()
@@ -1535,9 +1633,18 @@ class LiveBrowserRunner:
                             context.close()
                         except Exception:
                             pass
-                else:
-                    context.close()
-                browser.close()
+                    if browser is not None:
+                        browser.close()
+                elif not self.keep_open_on_finish:
+                    try:
+                        context.close()
+                    except Exception:
+                        pass
+                    if browser is not None:
+                        try:
+                            browser.close()
+                        except Exception:
+                            pass
 
         except Exception as exc:
             return LiveEpisodeResult(

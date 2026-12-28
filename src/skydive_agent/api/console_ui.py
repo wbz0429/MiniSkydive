@@ -86,6 +86,25 @@ CONSOLE_HTML = r"""<!DOCTYPE html>
   .msg.user { border-color: #0284c7; background: #0c243d; }
   .msg.say { border-color: #059669; background: #092622; }
   .msg .meta { font-size: 11px; color: var(--muted); margin-bottom: 2px; }
+  .studio-bar {
+    display: flex; align-items: center; gap: 6px; padding: 7px 18px;
+    background: #0d1424; border-bottom: 1px solid var(--border); overflow-x: auto; white-space: nowrap;
+  }
+  .studio-bar .lbl { font-size: 11.5px; color: var(--muted); font-weight: 600; margin-right: 4px; }
+  .preset-pill {
+    padding: 4px 10px; font-size: 12px; border-radius: 999px; background: #162238;
+    border: 1px solid #2b3d5e; color: #bae6fd; cursor: pointer;
+  }
+  .preset-pill:hover { background: #0c4a6e; border-color: var(--accent); color: #fff; }
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(3,7,18,0.72); display: none;
+    align-items: center; justify-content: center; z-index: 999;
+  }
+  .modal-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    padding: 18px 20px; width: 420px; max-width: 92vw; display: flex; flex-direction: column; gap: 10px;
+  }
+  .modal-card label { font-size: 12px; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }
   footer {
     display: flex; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--border); background: #0f1624;
   }
@@ -95,13 +114,15 @@ CONSOLE_HTML = r"""<!DOCTYPE html>
 <body>
 <header>
   <div class="brand">
-    <span>🪂 MiniSkydive Console</span>
+    <span>🪂 MiniSkydive Console · Unified Platform</span>
     <span class="badge"><span id="statusDot" class="dot"></span><span id="statusText">CONNECTING</span></span>
+    <span class="badge" id="modelBadge" title="Active Unified Model">🧠 loading...</span>
   </div>
   <div class="controls">
     <label style="font-size:12px;color:var(--muted)">Target:</label>
     <select id="targetSelect">
-      <option value="auto">Auto (Host Desktop)</option>
+      <option value="auto">Auto (Desktop + Smart Web)</option>
+      <option value="browser">🌐 Web &amp; Canvas (RUA v8)</option>
       <option value="android">📱 Android Phone (ADB)</option>
       <option value="windows">🪟 Windows Desktop</option>
       <option value="macos">🍎 macOS Desktop</option>
@@ -109,11 +130,31 @@ CONSOLE_HTML = r"""<!DOCTYPE html>
     <select id="serialSelect" title="ADB Device Serial">
       <option value="">Auto ADB Device</option>
     </select>
-    <button id="refreshDevBtn" title="Refresh ADB devices">↻</button>
+    <label class="badge" style="cursor:pointer" title="Pop up real Chromium window with glowing MiniSkydive AI cursor">
+      <input type="checkbox" id="visibleBrowserChk" style="margin:0" /> 🖥 Visible Browser
+    </label>
+    <button id="cfgBtn" title="Model & API Configuration">⚙ Model</button>
+    <button id="refreshDevBtn" title="Refresh target">↻</button>
     <button id="micBtn">🎙 Start Voice</button>
     <button id="stopBtn" class="danger" style="display:none">■ Stop (Esc)</button>
   </div>
 </header>
+<div class="studio-bar" id="studioBar">
+  <span class="lbl">🎨 RUA v8 一键高难画布实测:</span>
+  <span style="font-size:12px;color:var(--muted)">Loading presets...</span>
+</div>
+<div class="modal-backdrop" id="cfgModal">
+  <div class="modal-card">
+    <div style="font-weight:700;font-size:15px">⚙ Unified Model Configuration</div>
+    <label>OpenAI-Compatible Base URL<input id="cfgUrl" placeholder="http://.../v1" /></label>
+    <label>Model ID<input id="cfgModel" placeholder="deepseek-v4-1-flash-1214" /></label>
+    <label>API Token (leave blank to keep existing)<input id="cfgToken" type="password" placeholder="••••••••" /></label>
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px">
+      <button onclick="document.getElementById('cfgModal').style.display='none'">Cancel</button>
+      <button class="primary" id="cfgSaveBtn">Save &amp; Apply</button>
+    </div>
+  </div>
+</div>
 <main>
   <div class="stage">
     <div class="screen-wrap" id="screenWrap">
@@ -371,7 +412,72 @@ async function toggleMic() {
 }
 micBtn.addEventListener("click", toggleMic);
 
+async function loadUnifiedConfig() {
+  try {
+    const r = await fetch("/v1/config");
+    const c = await r.json();
+    const okTok = c.has_token ? "READY" : "NO KEY";
+    document.getElementById("modelBadge").textContent = `🧠 ${c.model || "unset"} · ${okTok}`;
+    document.getElementById("cfgUrl").value = c.url || "";
+    document.getElementById("cfgModel").value = c.model || "";
+    const brw = c.browser || {};
+    document.getElementById("visibleBrowserChk").checked = !brw.headless;
+  } catch (e) {}
+}
+
+async function loadStudioPresets() {
+  try {
+    const r = await fetch("/v1/browser/presets");
+    const d = await r.json();
+    const bar = document.getElementById("studioBar");
+    bar.innerHTML = '<span class="lbl">🎨 RUA v8 一键高难画布实测:</span>';
+    for (const p of (d.presets || [])) {
+      const btn = document.createElement("button");
+      btn.className = "preset-pill";
+      btn.textContent = p.label;
+      btn.onclick = async () => {
+        if (targetSelect.value !== "browser") {
+          targetSelect.value = "browser";
+          await fetch("/v1/device", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ device_target: "browser" }) });
+        }
+        addLog("user", `[${p.label}] ${p.url || ""}`);
+        if (ws && ws.readyState === 1) {
+          ws.send(JSON.stringify({ type: "input.text.append", data: { text: p.prompt } }));
+        }
+      };
+      bar.appendChild(btn);
+    }
+  } catch (e) {}
+}
+
+document.getElementById("visibleBrowserChk").addEventListener("change", async (e) => {
+  await fetch("/v1/config", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({ browser: { headless: !e.target.checked } })
+  });
+  loadUnifiedConfig();
+});
+
+document.getElementById("cfgBtn").addEventListener("click", () => {
+  document.getElementById("cfgModal").style.display = "flex";
+});
+document.getElementById("cfgSaveBtn").addEventListener("click", async () => {
+  const payload = {
+    url: document.getElementById("cfgUrl").value.trim(),
+    model: document.getElementById("cfgModel").value.trim()
+  };
+  const tok = document.getElementById("cfgToken").value.trim();
+  if (tok) payload.token = tok;
+  await fetch("/v1/config", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload) });
+  document.getElementById("cfgToken").value = "";
+  document.getElementById("cfgModal").style.display = "none";
+  loadUnifiedConfig();
+});
+
 loadDeviceInfo();
+loadUnifiedConfig();
+loadStudioPresets();
 connectWS();
 </script>
 </body>
