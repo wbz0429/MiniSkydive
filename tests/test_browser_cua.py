@@ -721,6 +721,86 @@ def test_llm_bridge_fast_fail_on_upstream_receiving_response_400_and_hetero_s2_f
         mock_http.close()
 
 
+def test_rua_v7_spa_view_ledger_modal_safe_multiaction_and_final_step_guard() -> None:
+    s1 = _FakeLLMClient(
+        [
+            # Step 1: risky multi-click batch where bid 10 is an [in-menu] option -> must truncate after click('10')
+            json.dumps({"thought": "pick menu", "memory": "m1", "next_goal": "g1", "action": "click('10')\nclick('20')"}),
+            # Step 2: safe multi-checkbox batch -> must keep all 3 checkbox clicks
+            json.dumps({"thought": "check 2", "memory": "m2", "next_goal": "g2", "action": "click('31')\nclick('32')"}),
+            # Step 3 (max_steps=3!): final answer on same SPA URL after state changed -> final-step guard preserves answer
+            json.dumps({"thought": "done", "memory": "m3", "next_goal": "g3", "action": "send_msg_to_user('Deleted 4 emails, 50 left')"}),
+        ]
+    )
+    # Even if S2 would have rejected, step 3 == max_steps=3 must not discard send_msg_to_user
+    s2 = _FakeLLMClient(
+        [
+            json.dumps({"approved": False, "reason": "Re-check", "missing_steps": "noop", "override_action": "keyboard_press('Enter')"})
+        ]
+    )
+    cfg = BrowserCUAConfig(
+        arch="rua_dual_brain",
+        max_steps=3,
+        use_compact_axtree=True,
+        use_multiaction=True,
+        use_structured_memory=True,
+        use_s2_verifier=True,
+        use_zero_trust_verifier=True,
+        use_evidence_ledger=True,
+        use_spa_view_ledger=True,
+        use_modal_safe_multiaction=True,
+        use_final_step_terminal_guard=True,
+        use_screenshot=False,
+    )
+    agent = MiniSkydiveBrowserCUAAgent(cfg, s1_client=s1, s2_client=s2)  # type: ignore[arg-type]
+
+    ep = {
+        "10": {"visibility": 1.0, "bbox": [10, 10, 80, 24], "clickable": True, "set_of_marks": True},
+        "20": {"visibility": 1.0, "bbox": [10, 50, 80, 24], "clickable": True, "set_of_marks": True},
+        "31": {"visibility": 1.0, "bbox": [10, 90, 20, 20], "clickable": True, "set_of_marks": True},
+        "32": {"visibility": 1.0, "bbox": [10, 120, 20, 20], "clickable": True, "set_of_marks": True},
+    }
+    obs_step1 = {
+        "task_id": "v7-1",
+        "goal_object": [{"type": "text", "text": "Clean inbox"}],
+        "url": "https://mail.example.com/",
+        "axtree_txt": (
+            "RootWebArea 'Mail'\n"
+            " StaticText 'Showing 1-50 of 54'\n"
+            " [20] button 'Save'\n"
+            " [31] checkbox 'msg-1'\n"
+            " [32] checkbox 'msg-2'\n"
+            " [10] option 'Every weekday' [in-menu]"
+        ),
+        "extra_element_properties": ep,
+        "last_action_error": "",
+    }
+    act1, _ = agent.act(obs_step1)
+    assert act1 == "click('10')"
+
+    obs_step2 = {
+        **obs_step1,
+        "axtree_txt": (
+            "RootWebArea 'Mail'\n"
+            " StaticText 'Showing 1-50 of 50'\n"
+            " [31] checkbox 'msg-1'\n"
+            " [32] checkbox 'msg-2'"
+        ),
+        "page_text": "[FIND_IN_PAGE query=\"Section 11\" total_matches=1 doc_chars=500]\n[Match 1 @char 10] ...Reserved 0x02...",
+    }
+    act2, _ = agent.act(obs_step2)
+    assert act2 == "click('31')\nclick('32')"
+    # Verify Step 2 prompt included Step 1 Initial Baseline State ('1-50 of 54') on the SAME SPA URL!
+    step2_user_txt = s1.calls[1]["messages"][1]["content"][0]["text"]
+    assert "Initial Baseline State of Current URL" in step2_user_txt
+    assert "Showing 1-50 of 54" in step2_user_txt
+
+    act3, _ = agent.act(obs_step2)
+    assert act3 == "send_msg_to_user('Deleted 4 emails, 50 left')"
+    assert len(s2.calls) == 0  # Final-step guard bypassed destructive rejection at step 3/3
+
+
+
 
 
 

@@ -164,11 +164,15 @@ def build_skydive_cfg(args: argparse.Namespace, max_steps: int) -> BrowserCUACon
     )
     if args.preset == "rua_v4":
         return BrowserCUAConfig(**v4, **common)
-    if args.preset in ("rua_v5", "rua_v6"):
+    if args.preset in ("rua_v5", "rua_v6", "rua_v7"):
         extra: dict[str, Any] = dict(use_zero_trust_verifier=True, use_crop_zoom_recovery=True)
-        if args.preset == "rua_v6":
+        if args.preset in ("rua_v6", "rua_v7"):
             extra["use_evidence_ledger"] = True
             extra["use_calc_and_find_tools"] = True
+        if args.preset == "rua_v7":
+            extra["use_spa_view_ledger"] = True
+            extra["use_modal_safe_multiaction"] = True
+            extra["use_final_step_terminal_guard"] = True
         return BrowserCUAConfig(**v4, **extra, **common)
     raise ValueError(f"Unknown preset: {args.preset}")
 
@@ -880,7 +884,7 @@ async def amain() -> int:
     ap.add_argument("--_bu-worker-json", default="", help=argparse.SUPPRESS)
     ap.add_argument("--exp-id", default="wb_run")
     ap.add_argument("--agent", default="skydive", choices=["skydive", "browser-use", "bcode"])
-    ap.add_argument("--preset", default="rua_v5", choices=["baseline", "rua_v4", "rua_v5", "rua_v6"])
+    ap.add_argument("--preset", default="rua_v5", choices=["baseline", "rua_v4", "rua_v5", "rua_v6", "rua_v7"])
     ap.add_argument("--split", default="all30")
     ap.add_argument("--model", default="deepseek-v4-1-flash-1214")
     ap.add_argument("--s1-model", default="")

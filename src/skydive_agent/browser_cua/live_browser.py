@@ -162,6 +162,13 @@ _DOM_EXTRACT_JS = r"""
     const ariaLabel = el.getAttribute && el.getAttribute('aria-label');
     if (ariaLabel && ariaLabel.trim()) return cleanText(ariaLabel);
     const title = el.getAttribute && el.getAttribute('title');
+    const dataTip = el.getAttribute && (
+      el.getAttribute('data-tooltip') ||
+      el.getAttribute('data-title') ||
+      el.getAttribute('data-original-title') ||
+      el.getAttribute('data-tip') ||
+      el.getAttribute('aria-description')
+    );
     const placeholder = el.getAttribute && el.getAttribute('placeholder');
     const alt = el.getAttribute && el.getAttribute('alt');
     const tag = el.tagName;
@@ -175,14 +182,28 @@ _DOM_EXTRACT_JS = r"""
       }
       if (placeholder) return cleanText(placeholder);
       if (title) return cleanText(title);
+      if (dataTip) return cleanText(dataTip);
       if (el.getAttribute('name')) return cleanText(el.getAttribute('name'));
       if (tag === 'INPUT' && (el.type === 'submit' || el.type === 'button')) return cleanText(el.value);
       return '';
     }
-    if (tag === 'IMG') return cleanText(alt || title || '');
-    const txt = cleanText(el.innerText || el.textContent || '');
+    if (tag === 'IMG') return cleanText(alt || title || dataTip || '');
+    const txt = cleanText(el.innerText || '');
     if (txt) return txt;
-    return cleanText(title || alt || placeholder || '');
+    if (title || dataTip || alt || placeholder) return cleanText(title || dataTip || alt || placeholder || '');
+    // Fallback for unlabeled SVG icon buttons: inspect <svg><title> or labelled child node
+    if (el.querySelector) {
+      const svgTitle = el.querySelector('svg title');
+      if (svgTitle && svgTitle.textContent && svgTitle.textContent.trim()) {
+        return cleanText(svgTitle.textContent);
+      }
+      const childTip = el.querySelector('[aria-label],[title],[data-tooltip],[alt]');
+      if (childTip) {
+        const cVal = childTip.getAttribute('aria-label') || childTip.getAttribute('title') || childTip.getAttribute('data-tooltip') || childTip.getAttribute('alt') || '';
+        if (cVal.trim()) return cleanText(cVal);
+      }
+    }
+    return cleanText(el.textContent || '');
   }
 
   // Passive CAPTCHA / Anti-Bot Detection (read-only signal, NEVER interacts with CAPTCHA)
@@ -335,25 +356,29 @@ _DOM_EXTRACT_JS = r"""
     } else if (
       hasSize && (
         HEADING_TAGS.has(tag) || tag === 'CANVAS' ||
-        role === 'dialog' || role === 'alertdialog' || role === 'alert' || role === 'table' || role === 'region'
+        role === 'dialog' || role === 'alertdialog' || role === 'alert' || role === 'table' || role === 'region' ||
+        (node.scrollHeight > node.clientHeight + 24 && /(auto|scroll)/.test(style.overflowY || '') && rect.height >= 40 && rect.height < vh * 0.92)
       )
     ) {
+      const isScrollBox = (node.scrollHeight > node.clientHeight + 24 && /(auto|scroll)/.test(style.overflowY || '') && rect.height >= 40 && rect.height < vh * 0.92);
+      const effRole = (role === 'generic' && isScrollBox) ? 'region' : role;
       const bid = String(nextBid++);
       node.setAttribute('data-skydive-bid', bid);
-      const isGeomTarget = (tag === 'CANVAS' || role === 'region');
+      const isGeomTarget = (tag === 'CANVAS' || effRole === 'region' || isScrollBox);
       props[bid] = {
         bbox: [Math.round(rect.x), Math.round(rect.y), Math.round(rect.width), Math.round(rect.height)],
         visibility: inViewport ? 1.0 : 0.0,
         clickable: isGeomTarget,
         set_of_marks: isGeomTarget && inViewport,
       };
-      const name = (HEADING_TAGS.has(tag) || role === 'region' || tag === 'CANVAS')
+      const name = (HEADING_TAGS.has(tag) || effRole === 'region' || tag === 'CANVAS')
         ? getAccessibleName(node).replace(/'/g, "\\'")
         : '';
+      const scrollSuffix = isScrollBox ? ' scrollable=True' : '';
       const rectSuffix = isGeomTarget
         ? ` rect=(${Math.round(rect.x)},${Math.round(rect.y)},${Math.round(rect.width)}x${Math.round(rect.height)})`
         : '';
-      lines.push(`${pad}[${bid}] ${role} '${name}'${rectSuffix}`);
+      lines.push(`${pad}[${bid}] ${effRole} '${name}'${scrollSuffix}${rectSuffix}`);
       nodeCount++;
       if (HEADING_TAGS.has(tag)) return; // Already emitted heading text
     }
@@ -436,31 +461,44 @@ _FIND_IN_PAGE_JS = r"""
   const terms = qRaw.split('|').map(s => s.trim().toLowerCase()).filter(Boolean);
   if (!terms.length) return '[FIND_IN_PAGE] Empty query.';
   const low = fullText.toLowerCase();
-  const hitPositions = [];
+  const perTermCap = Math.max(3, Math.ceil(15 / terms.length));
+  const selectedHits = [];
+  let totalMatches = 0;
+
   for (const term of terms) {
+    const termHits = [];
     let idx = 0;
     while (idx < low.length) {
       const found = low.indexOf(term, idx);
       if (found === -1) break;
-      hitPositions.push([found, term.length]);
+      termHits.push([found, term.length]);
       idx = found + Math.max(1, term.length);
-      if (hitPositions.length >= 200) break;
+      if (termHits.length >= 240) break;
+    }
+    totalMatches += termHits.length;
+    if (termHits.length <= perTermCap) {
+      for (const h of termHits) selectedHits.push(h);
+    } else {
+      // Sample evenly across first, middle, and late normative sections so TOC never starves body definitions
+      for (let k = 0; k < perTermCap; k++) {
+        const pickIdx = Math.min(termHits.length - 1, Math.round((k * (termHits.length - 1)) / Math.max(1, perTermCap - 1)));
+        selectedHits.push(termHits[pickIdx]);
+      }
     }
   }
-  hitPositions.sort((a, b) => a[0] - b[0]);
-  // Merge overlapping context windows
+  selectedHits.sort((a, b) => a[0] - b[0]);
   const snippets = [];
   let lastEnd = -1000;
-  for (const [pos, tlen] of hitPositions) {
+  for (const [pos, tlen] of selectedHits) {
     if (pos < lastEnd - 60) continue;
-    const s = Math.max(0, pos - 260);
+    const s = Math.max(0, pos - 240);
     const e = Math.min(fullText.length, pos + tlen + 320);
     lastEnd = e;
     const excerpt = fullText.slice(s, e).replace(/\s+/g, ' ').trim();
     snippets.push(`[Match ${snippets.length + 1} @char ${pos}] ...${excerpt}...`);
-    if (snippets.length >= 14) break;
+    if (snippets.length >= 16) break;
   }
-  return `[FIND_IN_PAGE query=${JSON.stringify(qRaw)} total_matches=${hitPositions.length} doc_chars=${fullText.length}]\n` +
+  return `[FIND_IN_PAGE query=${JSON.stringify(qRaw)} total_matches=${totalMatches} doc_chars=${fullText.length}]\n` +
     (snippets.length ? snippets.join('\n\n') : '(No matches found on current page.)');
 }
 """
@@ -1010,6 +1048,20 @@ class LiveBrowserRunner:
 
             if fn == "fill":
                 val = str(args[1] if len(args) > 1 else kwargs.get("value", ""))
+                # Normalize MM/DD/YYYY or YYYY/MM/DD to ISO YYYY-MM-DD when targeting HTML5 <input type="date">
+                try:
+                    is_date_input = bool(
+                        loc.evaluate("el => el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'date'")
+                    )
+                    if is_date_input:
+                        m_mdy = re.match(r"^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$", val.strip())
+                        m_ymd = re.match(r"^(\d{4})/(\d{1,2})/(\d{1,2})$", val.strip())
+                        if m_mdy:
+                            val = f"{int(m_mdy.group(3)):04d}-{int(m_mdy.group(1)):02d}-{int(m_mdy.group(2)):02d}"
+                        elif m_ymd:
+                            val = f"{int(m_ymd.group(1)):04d}-{int(m_ymd.group(2)):02d}-{int(m_ymd.group(3)):02d}"
+                except Exception:
+                    pass
                 loc.scroll_into_view_if_needed(timeout=4000)
                 try:
                     loc.fill(val, timeout=6000)
@@ -1158,16 +1210,60 @@ class LiveBrowserRunner:
                     # Execute action(s) sequentially
                     last_error = ""
                     terminated = False
-                    for sub_call in [c.strip() for c in action_str.splitlines() if c.strip()]:
+                    sub_calls = [c.strip() for c in action_str.splitlines() if c.strip()]
+                    for sub_idx, sub_call in enumerate(sub_calls):
                         page = _prune_pages()
+                        pre_url = page.url or ""
+                        pre_dialogs = 0
+                        if len(sub_calls) > 1:
+                            try:
+                                pre_dialogs = int(
+                                    page.evaluate(
+                                        """() => Array.from(document.querySelectorAll('dialog,[role="dialog"],[role="alertdialog"]'))
+                                            .filter(el => {
+                                                const s = window.getComputedStyle(el);
+                                                const r = el.getBoundingClientRect();
+                                                return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 10 && r.height > 10;
+                                            }).length"""
+                                    )
+                                    or 0
+                                )
+                            except Exception:
+                                pre_dialogs = 0
                         try:
                             is_term, term_text, extracted = _execute_single_action(page, sub_call, obs)
                             if extracted:
-                                pending_page_text = extracted
+                                pending_page_text = (
+                                    f"{pending_page_text}\n\n{extracted}".strip()
+                                    if pending_page_text
+                                    else extracted
+                                )
                             if is_term:
                                 final_result = term_text
                                 terminated = True
                                 break
+                            # If an intermediate action navigated or opened a new dialog/modal, stop batch so agent observes it
+                            if sub_idx + 1 < len(sub_calls):
+                                cur_page = _prune_pages()
+                                post_url = cur_page.url or ""
+                                if post_url != pre_url:
+                                    break
+                                try:
+                                    post_dialogs = int(
+                                        cur_page.evaluate(
+                                            """() => Array.from(document.querySelectorAll('dialog,[role="dialog"],[role="alertdialog"]'))
+                                                .filter(el => {
+                                                    const s = window.getComputedStyle(el);
+                                                    const r = el.getBoundingClientRect();
+                                                    return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 10 && r.height > 10;
+                                                }).length"""
+                                        )
+                                        or 0
+                                    )
+                                    if post_dialogs > pre_dialogs:
+                                        break
+                                except Exception:
+                                    pass
                         except Exception as exc:
                             last_error = f"{sub_call} failed: {type(exc).__name__}: {str(exc)[:240]}"
                             break

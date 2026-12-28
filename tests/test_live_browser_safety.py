@@ -163,3 +163,67 @@ def test_live_runner_rua_v6_single_digit_draggable_shadow_and_find_calc(tmp_path
     step4_prompt = s1.calls[3][1]["content"][0]["text"]
     assert "[CALC VERIFIED] sum([12, 30]) = 42" in step4_prompt
 
+
+def test_live_runner_rua_v7_svg_title_scrollable_date_iso_and_modal_stop(tmp_path: pathlib.Path) -> None:
+    pytest.importorskip("playwright.sync_api")
+    from skydive_agent.browser_cua.live_browser import LiveBrowserRunner
+
+    clauses = "".join(f"<p>Clause {i}: compliance requirement line.</p>" for i in range(25))
+    html = tmp_path / "v7_features.html"
+    html.write_text(
+        f"""<html><body>
+        <button id="svgBtn" onclick="document.getElementById('modal1').style.display='block'">
+          <svg width="16" height="16"><title>Open Schedule Modal</title><circle cx="8" cy="8" r="6"/></svg>
+        </button>
+        <button id="afterBtn" onclick="window._wrongAfterClick=true">ShouldNotClickDuringModalOpen</button>
+        <input id="dt1" type="date" />
+        <div id="scrollBox" onscroll="if(this.scrollTop>40) document.getElementById('scOut').textContent='SCROLLED_OK'"
+             style="height:80px;width:260px;overflow-y:scroll;border:1px solid #333;">{clauses}</div>
+        <div id="scOut">NOT_SCROLLED</div>
+        <div id="modal1" role="dialog" style="display:none;width:200px;height:100px;border:1px solid red;">ModalOpen!</div>
+        </body></html>""",
+        encoding="utf-8",
+    )
+
+    def _step(action: str) -> str:
+        return json.dumps({"thought": "t", "memory": "m", "next_goal": "g", "action": action})
+
+    s1 = _Scripted([
+        # Batching click('1') (opens role="dialog") + click('2') -> runner must stop batch right after modal opens!
+        _step("click('1')\nclick('2')"),
+        # Fill US date MM/DD/YYYY into <input type="date"> + scroll inner scrollable region ('4') + 2 run_calc calls
+        _step("fill('3', '08/31/2027')\nscroll_element('4', 300)"),
+        _step("run_calc('10 + 5')\nrun_calc('20 * 3')"),
+        _step("send_msg_to_user('v7_ok')"),
+    ])
+    cfg = BrowserCUAConfig(
+        arch="rua_dual_brain",
+        use_compact_axtree=True,
+        use_multiaction=True,
+        use_structured_memory=True,
+        use_extended_actions=True,
+        live_web_mode=True,
+        use_evidence_ledger=True,
+        use_calc_and_find_tools=True,
+        use_spa_view_ledger=True,
+        max_steps=6,
+    )
+    runner = LiveBrowserRunner(
+        cfg,
+        proxy_url="",
+        initial_url=html.as_uri(),
+        agent_factory=lambda c: MiniSkydiveBrowserCUAAgent(c, s1_client=s1, s2_client=s1),  # type: ignore[arg-type]
+    )
+    res = runner.run_task(task_id="v7-live", goal="Test RUA v7 live browser primitives")
+    assert res.error == "", res.error
+    assert res.final_result == "v7_ok"
+    step1_txt = s1.calls[0][1]["content"][0]["text"]
+    assert "button 'Open Schedule Modal'" in step1_txt
+    assert "scrollable=True" in step1_txt
+    step3_txt = s1.calls[2][1]["content"][0]["text"]
+    assert "value='2027-08-31'" in step3_txt
+    assert "SCROLLED_OK" in step3_txt
+    step4_txt = s1.calls[3][1]["content"][0]["text"]
+    assert "10 + 5 = 15" in step4_txt and "20 * 3 = 60" in step4_txt
+
+

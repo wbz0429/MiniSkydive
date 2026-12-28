@@ -7,6 +7,7 @@ seamless integration with `agisdk.REAL.harness`.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import re
 import time
@@ -112,6 +113,10 @@ class BrowserCUAConfig:
     evidence_ledger_max_pages: int = 12
     evidence_ledger_chars_per_page: int = 2400
     use_calc_and_find_tools: bool = False
+    # RUA v7 General Primitives
+    use_spa_view_ledger: bool = False
+    use_modal_safe_multiaction: bool = False
+    use_final_step_terminal_guard: bool = False
     history_window: int = 40
     trace_dir: str = ""
 
@@ -209,6 +214,10 @@ class MiniSkydiveBrowserCUAAgent:
         self.task_id: str = ""
         self.goal_text: str = ""
         self.evidence_ledger: dict[str, str] = {}
+        self.initial_url_ledger: dict[str, str] = {}
+        self.tool_evidence_ledger: list[str] = []
+        self.current_view_key: str = ""
+        self.current_digest_hash: str = ""
         self.calc_ledger: list[str] = []
 
     def _build_action_docs(self) -> str:
@@ -230,11 +239,32 @@ class MiniSkydiveBrowserCUAAgent:
                     if len(self.calc_ledger) > 16:
                         self.calc_ledger.pop(0)
 
+            if self.cfg.use_spa_view_ledger:
+                for chunk in extra_page_text.split("\n\n[FIND_IN_PAGE"):
+                    blk = ("[FIND_IN_PAGE" + chunk) if not chunk.startswith("[FIND_IN_PAGE") and "[FIND_IN_PAGE" in extra_page_text and chunk != extra_page_text.split("\n\n[FIND_IN_PAGE")[0] else chunk
+                    blk = blk.strip()
+                    if blk.startswith("[FIND_IN_PAGE") and "(No matches found" not in blk:
+                        entry = f"(Step {self.step_count} @ {url})\n{blk[:1500]}"
+                        sig = blk.splitlines()[0]
+                        self.tool_evidence_ledger = [e for e in self.tool_evidence_ledger if sig not in e]
+                        self.tool_evidence_ledger.append(entry)
+                        if len(self.tool_evidence_ledger) > 8:
+                            self.tool_evidence_ledger.pop(0)
+                if "## Extracted Tables" in extra_page_text:
+                    tbl_sec = extra_page_text.split("## Page Text", 1)[0].strip()
+                    if tbl_sec:
+                        t_entry = f"(Step {self.step_count} @ {url})\n{tbl_sec[:1500]}"
+                        t_hash = hashlib.sha1(tbl_sec.encode("utf-8", "ignore")).hexdigest()[:10]
+                        if not any(t_hash in e for e in self.tool_evidence_ledger):
+                            self.tool_evidence_ledger.append(f"[tbl:{t_hash}] {t_entry}")
+                            if len(self.tool_evidence_ledger) > 8:
+                                self.tool_evidence_ledger.pop(0)
+
         if not self.cfg.use_evidence_ledger or not url or url == "about:blank":
             return
 
         digest_parts: list[str] = []
-        if extra_page_text:
+        if extra_page_text and not self.cfg.use_spa_view_ledger:
             if extra_page_text.startswith("[FIND_IN_PAGE"):
                 digest_parts.append(extra_page_text[:1400])
             elif "## Extracted Tables" in extra_page_text:
@@ -273,32 +303,94 @@ class MiniSkydiveBrowserCUAAgent:
         if not digest:
             return
         capped = digest[: self.cfg.evidence_ledger_chars_per_page]
-        # Maintain MRU order across distinct visited URLs
-        if url in self.evidence_ledger:
-            del self.evidence_ledger[url]
-        self.evidence_ledger[url] = f"(Step {self.step_count})\n{capped}"
+        if self.cfg.use_spa_view_ledger:
+            d_hash = hashlib.sha1(capped.encode("utf-8", "ignore")).hexdigest()[:8]
+            self.current_digest_hash = d_hash
+            if url not in self.initial_url_ledger:
+                self.initial_url_ledger[url] = f"(Initial Baseline at Step {self.step_count} | hash={d_hash})\n{capped[:1400]}"
+            view_key = f"{url} [view:{d_hash}]"
+            self.current_view_key = view_key
+            if view_key in self.evidence_ledger:
+                del self.evidence_ledger[view_key]
+            self.evidence_ledger[view_key] = f"(Step {self.step_count})\n{capped}"
+        else:
+            # Maintain MRU order across distinct visited URLs (RUA v6)
+            if url in self.evidence_ledger:
+                del self.evidence_ledger[url]
+            self.evidence_ledger[url] = f"(Step {self.step_count})\n{capped}"
         while len(self.evidence_ledger) > self.cfg.evidence_ledger_max_pages:
             oldest_key = next(iter(self.evidence_ledger))
             del self.evidence_ledger[oldest_key]
 
     def _format_evidence_ledger(self, *, exclude_url: str = "") -> str:
-        if not self.cfg.use_evidence_ledger and not self.calc_ledger:
+        if not self.cfg.use_evidence_ledger and not self.calc_ledger and not self.tool_evidence_ledger:
             return ""
         sections: list[str] = []
         if self.calc_ledger:
             sections.append("## Verified Calculations (Exact AST Scratchpad)\n" + "\n".join(self.calc_ledger))
+        if self.cfg.use_spa_view_ledger and self.tool_evidence_ledger:
+            sections.append(
+                "## Harness-Captured Search & Table Excerpts\n" + "\n\n".join(self.tool_evidence_ledger)
+            )
+        if self.cfg.use_spa_view_ledger and exclude_url and exclude_url in self.initial_url_ledger:
+            init_snap = self.initial_url_ledger[exclude_url]
+            if f"hash={self.current_digest_hash}" not in init_snap:
+                sections.append(
+                    "## Initial Baseline State of Current URL (Pre-Action Reference)\n"
+                    f"### URL: {exclude_url} {init_snap}"
+                )
         if self.cfg.use_evidence_ledger and self.evidence_ledger:
-            prior_items = [
-                f"### URL: {u} {snap}"
-                for u, snap in self.evidence_ledger.items()
-                if u != exclude_url
-            ]
+            if self.cfg.use_spa_view_ledger:
+                prior_items = [
+                    f"### {k} {snap}"
+                    for k, snap in self.evidence_ledger.items()
+                    if k != self.current_view_key
+                ]
+            else:
+                prior_items = [
+                    f"### URL: {u} {snap}"
+                    for u, snap in self.evidence_ledger.items()
+                    if u != exclude_url
+                ]
             if prior_items:
                 sections.append(
-                    "## Prior Visited Pages (Harness-Recorded DOM Ground Truth)\n"
+                    "## Prior Visited Pages & SPA Views (Harness-Recorded DOM Ground Truth)\n"
                     + "\n\n".join(prior_items)
                 )
         return "\n\n".join(sections)
+
+    def _enforce_modal_safe_multiaction(self, action: str, ax_str: str) -> str:
+        """Truncate risky multi-click batches after any overlay/dialog/navigation trigger click."""
+        sub_calls = [c.strip() for c in (action or "").splitlines() if c.strip()]
+        if len(sub_calls) <= 1:
+            return action
+        bid_meta: dict[str, tuple[str, str]] = {}
+        for ln in (ax_str or "").splitlines():
+            m = re.match(r"^\s*\[([^\]]+)\]\s+(\S+)\s*(.*)$", ln)
+            if m and m.group(1) not in bid_meta:
+                bid_meta[m.group(1)] = (m.group(2).lower(), m.group(3).lower())
+
+        overlay_roles = {"menuitem", "menuitemcheckbox", "menuitemradio", "option", "gridcell", "tab", "link"}
+        lifecycle_kw = re.compile(
+            r"\b(close|cancel|discard|delete|trash|remove|save|submit|confirm|create|invite|apply|switch|older|newer|next|prev|previous|search|clear)\b"
+        )
+        kept: list[str] = []
+        for idx, call in enumerate(sub_calls):
+            kept.append(call)
+            if idx + 1 >= len(sub_calls) or not call.startswith("click("):
+                continue
+            bid = self._extract_target_bid(call)
+            next_bid = self._extract_target_bid(sub_calls[idx + 1])
+            if bid and next_bid == bid:
+                # Repeated click on the exact same stepper / month-advance button is safe
+                continue
+            if bid and bid in bid_meta:
+                role, rest = bid_meta[bid]
+                if role in overlay_roles or "[in-menu]" in rest:
+                    break
+                if role == "button" and lifecycle_kw.search(rest):
+                    break
+        return "\n".join(kept)
 
     @staticmethod
     def _is_placeholder_answer(action: str) -> bool:
@@ -538,18 +630,18 @@ class MiniSkydiveBrowserCUAAgent:
 2. NEVER stop halfway or fabricate facts! Every name, number, price, date, count, or URL reported in `send_msg_to_user(...)` MUST come directly from verified on-screen content.
 3. For dropdowns, autocomplete inputs, and composite form controls:
    - After typing into an autocomplete input with `fill`, check if a suggestion list appeared and CLICK the matching suggestion or press `Enter`.
-   - On search, filter, and scheduling forms:
+   - On search, filter, modal, and scheduling forms:
+     * Before populating fields when multiple creation modes exist, check that the open form mode actually contains controls for EVERY requested attribute (such as recurrence or categories); inside any open modal/dialog, inspect and set ALL relevant dropdowns/radios/toggles rather than leaving project or type bindings on unassigned defaults.
      * Configure ALL requested parameters and breakdowns before executing Search/Save, and verify the rendered filter chips or field values on screen match the goal!
-     * Ensure the chosen UI entity or form mode actually supports every requested attribute (such as ranges, recurrence, or categories) before saving.
    - NEVER give up with `report_infeasible` unless blocked by a real CAPTCHA/login wall or truly impossible after exhausting search, filters, and pagination.
 4. For scrolling, overlays, inner lists, and unlabeled icons:
    - If an option inside an open dropdown/listbox (`[in-menu]`) OR an item inside an off-screen scrollable list/sidebar appears in the AX-tree, you can `click(bid)` it DIRECTLY (Playwright auto-scrolls the inner container!). To scroll an inner sidebar/list manually, use `scroll_element(bid, 500)` or `hover(bid_inside_list)` before `scroll(0, 500)`.
    - If a target button near the bottom/corner is partially covered by a floating chat bar or popup, `scroll(0, 300)` so the target moves into the clear center of the viewport.
    - Visually inspect unlabeled icon buttons (trash can = Delete, envelope = Mark read/unread, checkbox = Select, magnifying glass = Search, three dots `...` = More menu) in the screenshot instead of wasting many steps hovering each icon one by one.
 5. Maintain rich, accurate persistent `memory`: record all verified facts, names, visited items (so you never reopen the same listing twice), prices, dates, IDs, and completed vs remaining sub-steps.
-6. Multi-surface discovery & list filtering:
-   - NEVER guess or substitute a wrong entity, item, or filter! If a target is not in the default view after 1 search/scroll, check other navigation surfaces, tabs, or pagination (`>`) AND inspect the Off-screen section of the AX-tree.
-   - If an in-app search query or operator does not filter a list as expected, inspect the visible/off-screen sort column directly and paginate or scroll to locate matching rows.
+6. Multi-surface discovery, strict identity & range pagination:
+   - NEVER rationalize a near-homograph, partial name match with a different given/family name, or broader sibling category as "likely the target"! If the exact named entity is not in the default view, inspect secondary navigation tabs, directories, proposals/rosters, and pagination (`>`) AND check the Off-screen section of the AX-tree.
+   - When collecting or counting items matching a numeric/date range (`< X`, `<= X`, `>= X`) across sorted pages, continue paginating until the sort column crosses boundary `X` rather than stopping after page 1. If an in-app search query does not filter by status/attribute as expected, inspect the sort/status column directly across pages.
 7. If a `click(bid)` failed, toggled back and forth, or had no visible effect, IMMEDIATELY switch strategy: compare Previous vs Current screenshot to see what changed, inspect modals/dropdowns at the bottom of the AX-tree, check for a `...` menu or parent/child control, use `mouse_click(x, y)` on its exact `@(x,y)` coordinate, press `Enter`/`Escape`, or choose a different UI control.{live_web_rules}
 
 {action_docs}
@@ -890,6 +982,8 @@ Return STRICT JSON ONLY:
             self.prev_screenshot_url = next_prev_url
 
         action = turn.action
+        if self.cfg.arch == "rua_dual_brain" and self.cfg.use_multiaction and self.cfg.use_modal_safe_multiaction:
+            action = self._enforce_modal_safe_multiaction(action, ax_str)
         s2_verdict = ""
 
         # Support run_calc(...) and mouse_drag(...) natively inside non-live BrowserGym harnesses (e.g. REAL Bench)
@@ -935,10 +1029,16 @@ Return STRICT JSON ONLY:
 
         # System-2 Pre-Completion Strict Verifier Gate (gates BOTH send_msg_to_user and report_infeasible)
         is_terminal_action = action.startswith("send_msg_to_user(") or action.startswith("report_infeasible(")
+        at_final_step_answer = (
+            self.cfg.use_final_step_terminal_guard
+            and self.step_count >= self.cfg.max_steps
+            and action.startswith("send_msg_to_user(")
+        )
         if (
             self.cfg.arch == "rua_dual_brain"
             and self.cfg.use_s2_verifier
             and is_terminal_action
+            and not at_final_step_answer
             and self.verifier_rejections < self.cfg.max_verifier_rejections
         ):
             approved, feedback, override_action = self._run_s2_pre_finish_verifier(

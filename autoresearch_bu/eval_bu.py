@@ -409,15 +409,20 @@ def build_cfg(args: argparse.Namespace) -> BrowserCUAConfig:
         return BrowserCUAConfig(**v4, **common)
     if args.preset == "rua_v5":
         return BrowserCUAConfig(**v4, use_zero_trust_verifier=True, use_crop_zoom_recovery=True, **common)
-    if args.preset == "rua_v6":
-        return BrowserCUAConfig(
-            **v4,
+    if args.preset in ("rua_v6", "rua_v7"):
+        extra_bu = dict(
             use_zero_trust_verifier=True,
             use_crop_zoom_recovery=True,
             use_evidence_ledger=True,
             use_calc_and_find_tools=True,
-            **common,
         )
+        if args.preset == "rua_v7":
+            extra_bu.update(
+                use_spa_view_ledger=True,
+                use_modal_safe_multiaction=True,
+                use_final_step_terminal_guard=True,
+            )
+        return BrowserCUAConfig(**v4, **extra_bu, **common)
     raise ValueError(args.preset)
 
 
@@ -425,7 +430,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="MiniSkydive x BU Bench V1 evaluation")
     ap.add_argument("--exp-id", default="bu_dev")
     ap.add_argument("--split", default="screen10")
-    ap.add_argument("--preset", default="rua_v5", choices=["baseline", "rua_v4", "rua_v5", "rua_v6"])
+    ap.add_argument("--preset", default="rua_v5", choices=["baseline", "rua_v4", "rua_v5", "rua_v6", "rua_v7"])
     ap.add_argument("--s1-model", default="deepseek-v4-flash")
     ap.add_argument("--s1-effort", default="low")
     ap.add_argument("--s2-model", default="deepseek-v4-flash")
