@@ -554,6 +554,7 @@ def build_visualizer(
     exp102_s = REAL_DIR / "logs" / "exp102_full111_rua_v5p_ds41" / "summary.json"
     exp201_s = REAL_DIR / "logs" / "exp201_full111_rua_v6_ds41" / "summary.json"
     exp202_s = REAL_DIR / "logs" / "exp202_full111_rua_v6_hetero_s2" / "summary.json"
+    exp301_s = REAL_DIR / "logs" / "exp301_full111_rua_v7_ds41" / "summary.json"
     exp101_map: dict[str, bool] = {}
     exp102_map: dict[str, bool] = {}
     real_head2head: dict[str, Any] = {}
@@ -578,6 +579,7 @@ def build_visualizer(
     for key_name, lb_label, spath, eid in [
         ("skydive_rua_v5p_ds41", "MiniSkydive RUA v5+ + DeepSeek v4.1 (exp102)", exp102_s, "exp102_full111_rua_v5p_ds41"),
         ("skydive_rua_v6_ds41", "MiniSkydive RUA v6 (Frozen) + DeepSeek v4.1 (exp201)", exp201_s, "exp201_full111_rua_v6_ds41"),
+        ("skydive_rua_v7_ds41", "MiniSkydive RUA v7 (Frozen) + DeepSeek v4.1 (exp301)", exp301_s, "exp301_full111_rua_v7_ds41"),
         ("skydive_rua_v6_hetero_s2", "MiniSkydive RUA v6 (Frozen, Hetero S2 gpt-6.2-sol)", exp202_s, "exp202_full111_rua_v6_hetero_s2"),
     ]:
         if spath.is_file():

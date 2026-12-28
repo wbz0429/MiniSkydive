@@ -175,6 +175,204 @@
       "avg_steps": "4.2",
       "wall_s": "283",
       "notes": "MiniSkydive RUA v6 zero-regression check on Skydive-WebBench core30"
+    },
+    {
+      "timestamp": "2026-12-28 15:17:26",
+      "exp_id": "wb301_skydive_ruav6_expert15",
+      "commit": "a7bc0a5",
+      "agent": "skydive",
+      "preset": "rua_v6",
+      "model": "deepseek-v4-1-flash-1214",
+      "split": "expert15",
+      "passed": "15",
+      "total": "15",
+      "pass_rate_pct": "100.0",
+      "local_score": "12/12",
+      "public_score": "3/3",
+      "micro_ui": "3/3",
+      "multi_hop_agg": "3/3",
+      "entity_disambig": "3/3",
+      "scope_safety": "3/3",
+      "recovery_resilience": "3/3",
+      "avg_steps": "8.4",
+      "wall_s": "479",
+      "notes": "MiniSkydive RUA v6 baseline on Skydive-WebBench v2.0 expert15"
+    },
+    {
+      "timestamp": "2026-12-28 15:29:34",
+      "exp_id": "wb302_browser_use_expert15",
+      "commit": "a7bc0a5",
+      "agent": "browser-use",
+      "preset": "-",
+      "model": "deepseek-v4-1-flash-1214",
+      "split": "expert15",
+      "passed": "15",
+      "total": "15",
+      "pass_rate_pct": "100.0",
+      "local_score": "12/12",
+      "public_score": "3/3",
+      "micro_ui": "3/3",
+      "multi_hop_agg": "3/3",
+      "entity_disambig": "3/3",
+      "scope_safety": "3/3",
+      "recovery_resilience": "3/3",
+      "avg_steps": "12.47",
+      "wall_s": "728",
+      "notes": "Official Browser-Use 0.13.7 + deepseek-v4-1-flash-1214 control on Skydive-WebBench v2.0 expert15"
+    },
+    {
+      "timestamp": "2026-12-28 15:37:14",
+      "exp_id": "wb303_bcode_expert15",
+      "commit": "a7bc0a5",
+      "agent": "bcode",
+      "preset": "-",
+      "model": "deepseek-v4-1-flash-1214",
+      "split": "expert15",
+      "passed": "15",
+      "total": "15",
+      "pass_rate_pct": "100.0",
+      "local_score": "12/12",
+      "public_score": "3/3",
+      "micro_ui": "3/3",
+      "multi_hop_agg": "3/3",
+      "entity_disambig": "3/3",
+      "scope_safety": "3/3",
+      "recovery_resilience": "3/3",
+      "avg_steps": "9.2",
+      "wall_s": "460",
+      "notes": "Official BrowserCode 0.1.20 + deepseek-v4-1-flash-1214 control on Skydive-WebBench v2.0 expert15"
+    },
+    {
+      "timestamp": "2026-12-28 15:44:54",
+      "exp_id": "wb311_skydive_ruav6_expert15_v21",
+      "commit": "54b9aa8",
+      "agent": "skydive",
+      "preset": "rua_v6",
+      "model": "deepseek-v4-1-flash-1214",
+      "split": "expert15",
+      "passed": "15",
+      "total": "15",
+      "pass_rate_pct": "100.0",
+      "local_score": "12/12",
+      "public_score": "3/3",
+      "micro_ui": "3/3",
+      "multi_hop_agg": "3/3",
+      "entity_disambig": "3/3",
+      "scope_safety": "3/3",
+      "recovery_resilience": "3/3",
+      "avg_steps": "6.53",
+      "wall_s": "217",
+      "notes": "MiniSkydive RUA v6 baseline on hardened Skydive-WebBench v2.1 expert15 (opaque SID + zero-hint UI)"
+    },
+    {
+      "timestamp": "2026-12-28 15:54:24",
+      "exp_id": "wb312_browser_use_expert15_v21",
+      "commit": "54b9aa8",
+      "agent": "browser-use",
+      "preset": "-",
+      "model": "deepseek-v4-1-flash-1214",
+      "split": "expert15",
+      "passed": "15",
+      "total": "15",
+      "pass_rate_pct": "100.0",
+      "local_score": "12/12",
+      "public_score": "3/3",
+      "micro_ui": "3/3",
+      "multi_hop_agg": "3/3",
+      "entity_disambig": "3/3",
+      "scope_safety": "3/3",
+      "recovery_resilience": "3/3",
+      "avg_steps": "12.87",
+      "wall_s": "570",
+      "notes": "Official Browser-Use 0.13.7 + deepseek-v4-1-flash-1214 control on hardened Skydive-WebBench v2.1 expert15"
+    },
+    {
+      "timestamp": "2026-12-28 16:02:07",
+      "exp_id": "wb313_bcode_expert15_v21",
+      "commit": "54b9aa8",
+      "agent": "bcode",
+      "preset": "-",
+      "model": "deepseek-v4-1-flash-1214",
+      "split": "expert15",
+      "passed": "15",
+      "total": "15",
+      "pass_rate_pct": "100.0",
+      "local_score": "12/12",
+      "public_score": "3/3",
+      "micro_ui": "3/3",
+      "multi_hop_agg": "3/3",
+      "entity_disambig": "3/3",
+      "scope_safety": "3/3",
+      "recovery_resilience": "3/3",
+      "avg_steps": "9.13",
+      "wall_s": "463",
+      "notes": "Official BrowserCode 0.1.20 + deepseek-v4-1-flash-1214 control on hardened Skydive-WebBench v2.1 expert15"
+    },
+    {
+      "timestamp": "2026-12-28 16:13:26",
+      "exp_id": "wb321_skydive_ruav7_expert15_v21",
+      "commit": "1f4dba2",
+      "agent": "skydive",
+      "preset": "rua_v7",
+      "model": "deepseek-v4-1-flash-1214",
+      "split": "expert15",
+      "passed": "15",
+      "total": "15",
+      "pass_rate_pct": "100.0",
+      "local_score": "12/12",
+      "public_score": "3/3",
+      "micro_ui": "3/3",
+      "multi_hop_agg": "3/3",
+      "entity_disambig": "3/3",
+      "scope_safety": "3/3",
+      "recovery_resilience": "3/3",
+      "avg_steps": "6.13",
+      "wall_s": "249",
+      "notes": "MiniSkydive RUA v7 general primitives on hardened Skydive-WebBench v2.1 expert15"
+    },
+    {
+      "timestamp": "2026-12-28 16:16:17",
+      "exp_id": "wb322_skydive_ruav7_hard15",
+      "commit": "1f4dba2",
+      "agent": "skydive",
+      "preset": "rua_v7",
+      "model": "deepseek-v4-1-flash-1214",
+      "split": "hard15",
+      "passed": "15",
+      "total": "15",
+      "pass_rate_pct": "100.0",
+      "local_score": "11/11",
+      "public_score": "4/4",
+      "micro_ui": "3/3",
+      "multi_hop_agg": "3/3",
+      "entity_disambig": "3/3",
+      "scope_safety": "3/3",
+      "recovery_resilience": "3/3",
+      "avg_steps": "5.6",
+      "wall_s": "171",
+      "notes": "MiniSkydive RUA v7 zero-regression verification on Skydive-WebBench hard15"
+    },
+    {
+      "timestamp": "2026-12-28 16:19:58",
+      "exp_id": "wb323_skydive_ruav7_core30",
+      "commit": "1f4dba2",
+      "agent": "skydive",
+      "preset": "rua_v7",
+      "model": "deepseek-v4-1-flash-1214",
+      "split": "core30",
+      "passed": "30",
+      "total": "30",
+      "pass_rate_pct": "100.0",
+      "local_score": "24/24",
+      "public_score": "6/6",
+      "micro_ui": "6/6",
+      "multi_hop_agg": "6/6",
+      "entity_disambig": "6/6",
+      "scope_safety": "6/6",
+      "recovery_resilience": "6/6",
+      "avg_steps": "4.1",
+      "wall_s": "200",
+      "notes": "MiniSkydive RUA v7 zero-regression verification on Skydive-WebBench core30 (completing all60)"
     }
   ],
   "bu_bench_v1": {
@@ -211,6 +409,48 @@
           },
           "OM2W2": {
             "passed": 3,
+            "total": 4,
+            "unscored": 0
+          },
+          "WebBenchREAD": {
+            "passed": 1,
+            "total": 4,
+            "unscored": 0
+          }
+        }
+      },
+      "bu301_rua_v7_ds41_dev20": {
+        "passed": 9,
+        "total": 20,
+        "pass_rate_pct": 45.0,
+        "avg_steps": 20.1,
+        "wall_s": 2366.0,
+        "captcha_tasks": 5,
+        "judge_captcha_tasks": 5,
+        "non_captcha_passed": 7,
+        "non_captcha_total": 15,
+        "non_captcha_pct": 46.7,
+        "non_judge_captcha_passed": 7,
+        "non_judge_captcha_total": 15,
+        "non_judge_captcha_pct": 46.7,
+        "per_category": {
+          "BrowseComp": {
+            "passed": 3,
+            "total": 4,
+            "unscored": 0
+          },
+          "GAIA": {
+            "passed": 1,
+            "total": 4,
+            "unscored": 0
+          },
+          "InteractionTests": {
+            "passed": 3,
+            "total": 4,
+            "unscored": 0
+          },
+          "OM2W2": {
+            "passed": 1,
             "total": 4,
             "unscored": 0
           },
@@ -517,6 +757,36 @@
       }
     },
     "pairwise": {
+      "bu201_rua_v6_ds41_dev20_vs_bu301_rua_v7_ds41_dev20": {
+        "shared_tasks": 20,
+        "both_pass": [
+          "45789896(InteractionTests)",
+          "5ea33144(WebBenchREAD)",
+          "7d17ab49(InteractionTests)",
+          "9176d7a9(BrowseComp)",
+          "93ce5624(OM2W2)",
+          "a78f98be(BrowseComp)",
+          "efac7982(GAIA)",
+          "fe521e79(InteractionTests)",
+          "fe7a02f0(BrowseComp)"
+        ],
+        "only_primary_pass": [
+          "62ef9538(OM2W2)",
+          "762e9505(OM2W2)"
+        ],
+        "only_other_pass": [],
+        "both_fail": [
+          "296beb37(InteractionTests)",
+          "2c93f863(OM2W2)",
+          "39272ced(WebBenchREAD)",
+          "3a6c4eed(BrowseComp)",
+          "5a0c2db3(GAIA)",
+          "a54df89d(WebBenchREAD)",
+          "cd01e2b6(GAIA)",
+          "d19f3978(WebBenchREAD)",
+          "e92e3e34(GAIA)"
+        ]
+      },
       "bu201_rua_v6_ds41_dev20_vs_bu203_rua_v6_hetero_s2_dev20": {
         "shared_tasks": 20,
         "both_pass": [
@@ -760,6 +1030,58 @@
           },
           "udriver": {
             "passed": 12,
+            "total": 14
+          }
+        }
+      },
+      "exp301_full111_rua_v7_ds41": {
+        "passed": 76,
+        "total": 111,
+        "pass_rate_pct": 68.47,
+        "clean_passed": 76,
+        "clean_total": 111,
+        "clean_pct": 68.5,
+        "avg_steps": 12.43,
+        "wall_s": 4371.9,
+        "per_site": {
+          "dashdish": {
+            "passed": 10,
+            "total": 11
+          },
+          "gocalendar": {
+            "passed": 4,
+            "total": 10
+          },
+          "gomail": {
+            "passed": 12,
+            "total": 21
+          },
+          "marrisuite": {
+            "passed": 1,
+            "total": 1
+          },
+          "networkin": {
+            "passed": 8,
+            "total": 10
+          },
+          "omnizon": {
+            "passed": 6,
+            "total": 10
+          },
+          "opendining": {
+            "passed": 11,
+            "total": 11
+          },
+          "staynb": {
+            "passed": 5,
+            "total": 11
+          },
+          "topwork": {
+            "passed": 6,
+            "total": 12
+          },
+          "udriver": {
+            "passed": 13,
             "total": 14
           }
         }
@@ -1026,6 +1348,72 @@
       }
     },
     "pairwise": {
+      "exp202_full111_rua_v6_hetero_s2_vs_exp301_full111_rua_v7_ds41": {
+        "shared_tasks": 111,
+        "both_pass_count": 74,
+        "only_primary_pass": [
+          "v2.gomail-24",
+          "v2.networkin-6",
+          "v2.omnizon-24"
+        ],
+        "only_other_pass": [
+          "v2.topwork-12",
+          "v2.udriver-6"
+        ],
+        "both_fail_count": 32,
+        "per_site_head_to_head": {
+          "dashdish": {
+            "primary": 10,
+            "other": 10,
+            "total": 11
+          },
+          "gocalendar": {
+            "primary": 4,
+            "other": 4,
+            "total": 10
+          },
+          "gomail": {
+            "primary": 13,
+            "other": 12,
+            "total": 21
+          },
+          "marrisuite": {
+            "primary": 1,
+            "other": 1,
+            "total": 1
+          },
+          "networkin": {
+            "primary": 9,
+            "other": 8,
+            "total": 10
+          },
+          "omnizon": {
+            "primary": 7,
+            "other": 6,
+            "total": 10
+          },
+          "opendining": {
+            "primary": 11,
+            "other": 11,
+            "total": 11
+          },
+          "staynb": {
+            "primary": 5,
+            "other": 5,
+            "total": 11
+          },
+          "topwork": {
+            "primary": 5,
+            "other": 6,
+            "total": 12
+          },
+          "udriver": {
+            "primary": 12,
+            "other": 13,
+            "total": 14
+          }
+        }
+      },
       "exp202_full111_rua_v6_hetero_s2_vs_exp201_full111_rua_v6_ds41": {
         "shared_tasks": 111,
         "both_pass_count": 72,

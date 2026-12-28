@@ -210,6 +210,7 @@ def main() -> int:
         nargs="*",
         default=[
             "bu201_rua_v6_ds41_dev20",
+            "bu301_rua_v7_ds41_dev20",
             "bu203_rua_v6_hetero_s2_dev20",
             "bu101_rua_v5p_ds41_dev20",
             "ctrl102_bcode0120_ds41_dev20",
@@ -223,6 +224,7 @@ def main() -> int:
         nargs="*",
         default=[
             "exp202_full111_rua_v6_hetero_s2",
+            "exp301_full111_rua_v7_ds41",
             "exp201_full111_rua_v6_ds41",
             "exp102_full111_rua_v5p_ds41",
             "exp101_full111_official_demo_ds41",

@@ -291,6 +291,7 @@
         ["bu201_rua_v6_ds41_dev20", "MiniSkydive RUA v6 (冻结版同构 · dev20)", "ours"],
         ["bu_rua_v6_ds41_full100", "MiniSkydive RUA v6 (全量 Full-100 · 含80题纯盲测)", "ours"],
         ["bu202_rua_v6_ds41_heldout80", "MiniSkydive RUA v6 (未见 HeldOut-80 纯盲测)", "ours"],
+        ["bu301_rua_v7_ds41_dev20", "MiniSkydive RUA v7 (冻结极速版 20.1步 · dev20)", "ours"],
         ["bu203_rua_v6_hetero_s2_dev20", "MiniSkydive RUA v6 (异构 S2 gpt-6.2-sol · dev20)", "ours"],
         ["bu101_rua_v5p_ds41_dev20", "MiniSkydive RUA v5+ (优化前基线 · dev20)", "ours"],
         ["ctrl102_bcode0120_ds41_dev20", "Official BrowserCode 0.1.20 (Code-Act · dev20)", "control"],
@@ -329,16 +330,17 @@
       document.getElementById("buDuelBox").innerHTML = buHtml;
 
       const s202 = rh.skydive_rua_v6_hetero_s2;
+      const s301 = rh.skydive_rua_v7_ds41;
       const s201 = rh.skydive_rua_v6_ds41;
       const s102 = rh.skydive_rua_v5p_ds41;
       const s101 = rh.official_demo_ds41;
-      const bestOurs = s202 || s201 || s102;
+      const bestOurs = s202 || s301 || s201 || s102;
       if (bestOurs && s101) {
         const keySites = ["gomail", "opendining", "udriver", "gocalendar", "dashdish", "networkin", "omnizon", "topwork", "staynb", "marrisuite"];
         const bars = [
           s202 ? ["MiniSkydive RUA v6 (S1=DS-v4.1 + S2=gpt-6.2-sol)", s202, "ours"] : null,
+          s301 ? ["MiniSkydive RUA v7 (冻结版纯 DS-v4.1 · HeldOut 68.1%)", s301, "ours"] : null,
           s201 ? ["MiniSkydive RUA v6 (冻结版纯 DeepSeek v4.1)", s201, "ours"] : null,
-          s102 ? ["MiniSkydive RUA v5+ (DeepSeek v4.1)", s102, "ours"] : null,
           ["Official REAL DemoAgent (DeepSeek v4.1)", s101, "control"],
         ].filter(Boolean);
         document.getElementById("realDuelBox").innerHTML = bars.map(([lbl, arm, cls]) => `
@@ -349,13 +351,13 @@
           </div>
         `).join("") + `
           <div style="font-size:12px;color:var(--muted);margin:6px 0 12px;">
-            冻结版 RUA v6 同底座净胜 <strong style="color:#4ade80;">+10.8pp（75/111 vs 63/111，均步降至 12.41）</strong> · 异构慢脑 S2=gpt-6.2-sol 跃升至 <strong style="color:#4ade80;">69.4%（77/111，+12.6pp，OpenDining 11/11 满分！）</strong> · 全量提速 <strong style="color:#38bdf8;">2.84× ~ 2.95×</strong>
+            纯 DeepSeek v4.1 冻结版 RUA v7 跃升至 <strong style="color:#4ade80;">68.5%（76/111，未见 HeldOut-91 达 68.1%，OpenDining 11/11 满分）</strong> · 异构慢脑 S2=gpt-6.2-sol 达 <strong style="color:#4ade80;">69.4%（77/111，+12.6pp）</strong> · 仓库内置自建 <strong style="color:#38bdf8;">Skydive-WebBench v2.1 全量 60/60 (100.0%)</strong>
           </div>
           <table class="iter-table" style="font-size:12px;">
-            <thead><tr><th>商业站点</th><th>RUA v6 (异构 S2)</th><th>RUA v6 (纯 DS4.1)</th><th>Official DemoAgent</th><th>净增益</th></tr></thead>
+            <thead><tr><th>商业站点</th><th>RUA v6 (异构 S2)</th><th>RUA v7 (纯 DS4.1)</th><th>Official DemoAgent</th><th>净增益</th></tr></thead>
             <tbody>${keySites.map(site => {
               const a = (bestOurs.per_site || {})[site] || {passed:0,total:1};
-              const aHom = ((s201 || bestOurs).per_site || {})[site] || {passed:0,total:1};
+              const aHom = ((s301 || s201 || bestOurs).per_site || {})[site] || {passed:0,total:1};
               const b = (s101.per_site || {})[site] || {passed:0,total:1};
               const diff = a.passed - b.passed;
               const dStr = diff > 0 ? `<span style="color:#4ade80;font-weight:700;">+${diff} (+${((diff/a.total)*100).toFixed(1)}pp)</span>` : diff < 0 ? `<span style="color:#fbbf24;">${diff}</span>` : "0";
