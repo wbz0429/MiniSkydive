@@ -259,6 +259,11 @@ def main() -> int:
     parser.add_argument("--max-steps", type=int, default=25)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--boot-retries", type=int, default=2, help="Retries ONLY for n_steps==0 cold-boot network timeouts")
+    parser.add_argument(
+        "--retry-infra-only",
+        action="store_true",
+        help="Resume an existing summary.json by re-running ONLY Vercel cold-boot (n_steps==0) or /finish endpoint timeout records",
+    )
     parser.add_argument("--record-video", action="store_true", help="Record Playwright browser screen video (.webm) per task")
     # Feature toggles for clean ablation
     parser.add_argument("--compact-axtree", action="store_true")
@@ -368,12 +373,31 @@ def main() -> int:
         cfg_dict["_official_demo_model"] = args.official_demo_model
         cfg_dict["use_axtree"] = True
         cfg_dict["use_screenshot"] = True
+
+    prior_wall_s = 0.0
+    records: list[dict[str, Any]] = []
+    existing_summary = logs_root / "summary.json"
+    if args.retry_infra_only and existing_summary.is_file():
+        prev_data = json.loads(existing_summary.read_text(encoding="utf-8"))
+        prior_wall_s = float(prev_data.get("wall_s", 0.0) or 0.0)
+        retry_set: set[str] = set()
+        for r in prev_data.get("records", []):
+            em = str(r.get("err_msg") or "")
+            is_infra = (int(r.get("n_steps", 0) or 0) == 0 and bool(em)) or ("Validation endpoint not yet available" in em)
+            if is_infra:
+                retry_set.add(r["task_name"])
+            else:
+                records.append(r)
+        tasks_to_run = [t for t in tasks if t in retry_set]
+        print(f"  [retry-infra-only] Retaining {len(records)} clean tasks; retrying {len(tasks_to_run)} Vercel infra-timeout tasks: {tasks_to_run}", flush=True)
+    else:
+        tasks_to_run = list(tasks)
+
     work_items = [
         (t, version, cfg_dict, args.max_steps, str(results_dir), args.boot_retries, args.record_video)
-        for t in tasks
+        for t in tasks_to_run
     ]
 
-    records: list[dict[str, Any]] = []
     if args.workers <= 1:
         for item in work_items:
             rec = _run_one_task_worker(item)
@@ -412,7 +436,7 @@ def main() -> int:
                     flush=True,
                 )
 
-    wall_s = time.perf_counter() - t0
+    wall_s = prior_wall_s + (time.perf_counter() - t0)
     records.sort(key=lambda r: (_site_of(r["task_name"]), _task_num(r["task_name"])))
 
     passed = sum(1 for r in records if r["success"])

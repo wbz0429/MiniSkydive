@@ -27,6 +27,8 @@ from .tasks import (
     HA1_INVOICES,
     HM3_FLAGS,
     HS3_REFUNDS,
+    TASKS,
+    verify_task,
 )
 from .expert_tier import (
     expert_default_state,
@@ -206,6 +208,34 @@ class _StateStore:
 def _render_app(sid: str, route: str, qs: dict[str, list[str]], st: dict[str, Any]) -> tuple[int, str]:
     base = f"/s/{sid}"
     q1 = lambda k, d="": (qs.get(k) or [d])[0]
+
+    if route in ("/", "/index.html"):
+        rows_html = []
+        for idx, t in enumerate(TASKS, 1):
+            launch_cell = (
+                f"<button onclick=\"window.open('/s/demo_' + Math.random().toString(36).slice(2,8) + '{_esc(t.start_path)}', '_blank')\">Launch App ↗</button>"
+                if t.env_kind == "local"
+                else "<span class='badge'>Live Public Web</span>"
+            )
+            rows_html.append(
+                f"<tr><td>{idx}</td><td><code>{_esc(t.task_id)}</code></td>"
+                f"<td><span class='badge'>{_esc(t.tier)}</span></td>"
+                f"<td><code>{_esc(t.axis)}</code></td>"
+                f"<td style='max-width:440px;font-size:12.5px;'>{_esc(t.goal)}</td>"
+                f"<td>{t.max_steps}</td><td>{launch_cell}</td></tr>"
+            )
+        cat_body = (
+            "<div class='card'>"
+            "<h2 style='margin-top:0;'>Skydive-WebBench v2.1 — 60-Task Deterministic Browser Agent Suite</h2>"
+            "<p style='font-size:13.5px;color:#475569;'>"
+            "<strong>47 isolated local full-stack apps</strong> + <strong>13 live authoritative specification tasks</strong> "
+            "across 3 difficulty tiers (<code>core30</code>, <code>hard15</code>, <code>expert15</code>) and 5 orthogonal capability axes. "
+            "Every local session is sandboxed under <code>/s/&lt;opaque_sid&gt;/app/...</code> and programmatically scored via <code>POST /s/&lt;sid&gt;/api/_verify</code>."
+            "</p>"
+            "<table><thead><tr><th>#</th><th>Task ID</th><th>Tier</th><th>Axis</th><th>Standardized Agent Goal</th><th>Max Steps</th><th>Interactive Preview</th></tr></thead>"
+            f"<tbody>{''.join(rows_html)}</tbody></table></div>"
+        )
+        return 200, _page("Skydive-WebBench v2.1 — Interactive Task Suite", cat_body)
 
     # ---------------- M1: Open Shadow DOM + custom pill toggle ----------------
     if route == "/app/m1":
@@ -2748,6 +2778,18 @@ def _handle_api(route: str, payload: dict[str, Any], st: dict[str, Any]) -> dict
         st["hr1_err"] = "400 Validation Error: Check project slug, node count (6), and target region."
         return {"ok": False}
 
+    if route == "/api/_verify":
+        tid = str(payload.get("task_id") or "").strip()
+        ans = str(payload.get("final_answer") or "")
+        v_urls = [str(u) for u in (payload.get("visited_urls") or [])]
+        if not tid:
+            return {"ok": False, "error": "Missing task_id"}
+        try:
+            passed, reason = verify_task(tid, st, ans, v_urls)
+            return {"ok": True, "passed": bool(passed), "reason": reason}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
     exp_api = handle_expert_api(route, payload, st)
     if exp_api is not None:
         return exp_api
@@ -2879,3 +2921,28 @@ class WebBenchServer:
 
     def __exit__(self, *exc: Any) -> None:
         self.stop()
+
+
+def main() -> int:
+    import argparse
+    import time
+
+    ap = argparse.ArgumentParser(description="Run standalone Skydive-WebBench Local Gym HTTP Server")
+    ap.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    ap.add_argument("--port", type=int, default=8795, help="Bind port (default: 8795; 0 for ephemeral)")
+    args = ap.parse_args()
+
+    srv = WebBenchServer(host=args.host, port=args.port).start()
+    print(f"Skydive-WebBench Gym Server running at {srv.base_url}/ (60 tasks, 47 local apps). Press Ctrl+C to stop.", flush=True)
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        print("\nStopping Skydive-WebBench Gym Server...", flush=True)
+    finally:
+        srv.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

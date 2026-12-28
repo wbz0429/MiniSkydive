@@ -6,6 +6,7 @@
   <p>
     <a href="https://arxiv.org/pdf/2612.35593"><img src="https://img.shields.io/badge/arXiv-2612.35593-b31b1b?style=flat-square&logo=arxiv&logoColor=white" alt="arXiv Paper (2612.35593)" /></a>
     <a href="skydive-arena"><img src="https://img.shields.io/badge/Benchmark-Skydive--Arena%20(13%20Tasks)-ea580c?style=flat-square&logo=googlechrome&logoColor=white" alt="Skydive-Arena Benchmark" /></a>
+    <a href="skydive_webbench"><img src="https://img.shields.io/badge/Benchmark-Skydive--WebBench%20(60%20Tasks)-0284c7?style=flat-square&logo=googlechrome&logoColor=white" alt="Skydive-WebBench Benchmark" /></a>
     <br />
     <a href="https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-macOS-arm64.dmg"><img src="https://img.shields.io/badge/macOS-.dmg-0ea5e9?style=flat-square&logo=apple&logoColor=white" alt="macOS App (.dmg)" /></a>
     <a href="docs/windows.md"><img src="https://img.shields.io/badge/Windows-.exe-0078d4?style=flat-square&logo=windows11&logoColor=white" alt="Windows App (.exe)" /></a>
@@ -24,7 +25,7 @@
 </div>
 
 <p align="center">
-  [<a href="https://miniskydive.github.io">🌐 Project Homepage</a>] &nbsp;|&nbsp; [<a href="https://arxiv.org/pdf/2612.35593">📄 Paper (arXiv)</a>] &nbsp;|&nbsp; [<a href="skydive-arena">🏟️ Skydive-Arena Benchmark</a>]
+  [<a href="https://miniskydive.github.io">🌐 Project Homepage</a>] &nbsp;|&nbsp; [<a href="https://arxiv.org/pdf/2612.35593">📄 Paper (arXiv)</a>] &nbsp;|&nbsp; [<a href="skydive-arena">🏟️ Skydive-Arena</a>] &nbsp;|&nbsp; [<a href="skydive_webbench">🧭 Skydive-WebBench</a>]
   <br />
   [<a href="https://youtu.be/8TUHeB0NAtU">📽️ Demo Video (English)</a>] &nbsp;|&nbsp; [<a href="https://youtu.be/d3icdHYXgNI">📽️ 演示视频（中文）</a>]
 </p>
@@ -67,6 +68,7 @@ https://github.com/user-attachments/assets/1f8a1316-9ca6-4552-9b19-08eb231611d2
 Existing desktop suites freeze the environment while an agent thinks, whereas streaming dialogue benchmarks exclude GUI control. To bridge this evaluation gap, we introduce [**Skydive-Arena**](skydive-arena) — a controlled real-time desktop benchmark of **13 interactive tasks** across **5 capability categories** (**A: Dynamic Vision**, **B: Audio-Visual Coordination**, **C: Real-Time Collaboration**, **D: Long-Horizon Memory**, and **E: Comprehensive Challenges**). Every task runs under a deterministic **non-blocking world clock** with pre-synthesized bilingual speech/audio streams, a black-box screen/audio + mouse/keyboard interface, manually calibrated multi-level difficulty ladders, and objective **1,000-point programmatic scoring**.
 
 - **Play or Evaluate Locally**: All 13 interactive environments (including WebGL 2 + MuJoCo 3D physics and Univer Sheets) run **100% offline** in any desktop browser (`open skydive-arena/index.html?lang=en`), with built-in standardized agent prompts and programmatic JSON score export in [**`skydive-arena/`**](skydive-arena).
+- **Autonomous Web-Agent Diagnostic Suite ([`Skydive-WebBench`](skydive_webbench))**: Complementing real-time desktop control, [**`skydive_webbench/`**](skydive_webbench) provides **60 zero-leakage deterministic web-agent tasks** (`47` self-hosted full-stack local apps + `13` live RFC/PEP/W3C/SQLite specification synthesis tasks across `core30`, `hard15`, and `expert15` × 5 orthogonal capability axes), with standalone interactive server mode (`python3 -m skydive_webbench.server --port 8795`), HTTP `/api/_verify` scoring, and unified adapters for **MiniSkydive**, **Browser-Use**, and **BrowserCode**.
 
 <br />
 

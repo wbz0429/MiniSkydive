@@ -254,3 +254,13 @@ def test_expert15_verifiers_and_server_workflows() -> None:
         _http_post(f"{srv.base_url}/s/es3ok/api/es3_act", {"op": "hold", "amount": "2583.90", "reason": "THRESHOLD_EXCEEDED"})
         assert verify_task("E_S3_post_tax_threshold_hold_gate", srv.get_state("es3ok"), "Landed 2583.90 -> HOLD-BAT782-258390")[0]
 
+        # Interactive catalog '/' and language-agnostic HTTP '/api/_verify' endpoint work cleanly
+        code_idx, idx_bytes, _ = _http_get(f"{srv.base_url}/")
+        assert code_idx == 200 and b"Skydive-WebBench" in idx_bytes
+        vres = _http_post(
+            f"{srv.base_url}/s/es3ok/api/_verify",
+            {"task_id": "E_S3_post_tax_threshold_hold_gate", "final_answer": "Landed 2583.90 -> HOLD-BAT782-258390"},
+        )
+        assert vres["ok"] is True and vres["passed"] is True
+
+
