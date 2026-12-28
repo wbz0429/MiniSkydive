@@ -88,7 +88,11 @@ def resolve_split(split: str) -> list[TaskSpec]:
         return [t for t in TASKS if t.tier == "core"]
     if split == "hard15":
         return [t for t in TASKS if t.tier == "hard"]
+    if split == "expert15":
+        return [t for t in TASKS if t.tier == "expert"]
     if split == "all45":
+        return [t for t in TASKS if t.tier in ("core", "hard")]
+    if split == "all60":
         return list(TASKS)
     if split == "local24":
         return [t for t in TASKS if t.tier == "core" and t.env_kind == "local"]
@@ -108,10 +112,15 @@ def resolve_split(split: str) -> list[TaskSpec]:
         if ax not in AXES:
             raise ValueError(f"Unknown axis {ax!r}; expected one of {AXES}")
         return [t for t in TASKS if t.tier == "hard" and t.axis == ax]
+    if split.startswith("expert_axis:"):
+        ax = split.split(":", 1)[1].strip()
+        if ax not in AXES:
+            raise ValueError(f"Unknown axis {ax!r}; expected one of {AXES}")
+        return [t for t in TASKS if t.tier == "expert" and t.axis == ax]
     if split.startswith("task:"):
         ids = [x.strip() for x in split.split(":", 1)[1].split(",") if x.strip()]
         return [by_id[i] for i in ids]
-    raise ValueError("split must be core30 (all30) | hard15 | all45 | local24 | public6 | axis:<axis> | hard_axis:<axis> | task:<id,...>")
+    raise ValueError("split must be core30 | hard15 | expert15 | all45 | all60 | local24 | public6 | axis:<axis> | hard_axis:<axis> | expert_axis:<axis> | task:<id,...>")
 
 
 def format_task_prompt(task: TaskSpec, start_url: str) -> str:
@@ -261,6 +270,7 @@ async def _bu_worker_entry(worker_json_path: str) -> int:
     sandbox_dir = pathlib.Path(tempfile.mkdtemp(prefix="bu_wb_sandbox_"))
     avail_files = [
         str(make_sandbox_upload_file(sandbox_dir, "certificate.pdf")),
+        str(make_sandbox_upload_file(sandbox_dir, "dpa_signed.pdf")),
         str(make_sandbox_upload_file(sandbox_dir, "sample.txt")),
     ]
     proxy_cfg = (
@@ -642,8 +652,9 @@ async def _run_bcode_one(
         state_home = task_tmp / "home"
         for d in (workspace, shots_dir, state_home):
             d.mkdir(parents=True, exist_ok=True)
-        # Provide a harmless sandbox PDF inside workspace so file-upload tasks have a non-personal dummy PDF
+        # Provide harmless sandbox PDFs inside workspace so file-upload tasks have non-personal dummy PDFs
         make_sandbox_upload_file(workspace, "certificate.pdf")
+        make_sandbox_upload_file(workspace, "dpa_signed.pdf")
 
         chrome_proc = None
         bcode_proc = None

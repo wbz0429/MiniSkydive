@@ -12,6 +12,7 @@ from skydive_webbench.tasks import (
     expected_a1,
     expected_a2,
     expected_a3,
+    expected_ea1,
     expected_ha1,
     verify_task,
 )
@@ -36,20 +37,23 @@ def _http_post(url: str, payload: object) -> dict:
 
 
 def test_task_matrix_orthogonality_and_splits() -> None:
-    assert len(TASKS) == 45
-    assert len({t.task_id for t in TASKS}) == 45
+    assert len(TASKS) == 60
+    assert len({t.task_id for t in TASKS}) == 60
     assert len(resolve_split("core30")) == 30
     assert len(resolve_split("all30")) == 30
     assert len(resolve_split("hard15")) == 15
+    assert len(resolve_split("expert15")) == 15
     assert len(resolve_split("all45")) == 45
+    assert len(resolve_split("all60")) == 60
     for ax in AXES:
         assert len([t for t in resolve_split("core30") if t.axis == ax]) == 6
         assert len(resolve_split(f"hard_axis:{ax}")) == 3
-        assert len(resolve_split(f"axis:{ax}")) == 9
+        assert len(resolve_split(f"expert_axis:{ax}")) == 3
+        assert len(resolve_split(f"axis:{ax}")) == 12
     assert len(resolve_split("local24")) == 24
     assert len(resolve_split("public6")) == 6
-    assert len(resolve_split("local")) == 35
-    assert len(resolve_split("public")) == 10
+    assert len(resolve_split("local")) == 47
+    assert len(resolve_split("public")) == 13
 
 
 def test_local_server_all_34_routes_pngs_virtual_grid_and_null_post() -> None:
@@ -180,3 +184,73 @@ def test_core_and_hard15_verifiers() -> None:
         {"task_id": "H_A2_pub_ietf_http_rfcs_synthesis", "axis": "multi_hop_agg", "env_kind": "public", "score": 0, "steps": 14},
     ])
     assert summ["passed"] == 1 and summ["tasks"] == 2
+
+
+def test_expert15_verifiers_and_server_workflows() -> None:
+    ea1_cnt, ea1_burn = expected_ea1()
+    assert ea1_cnt > 5 and ea1_burn > 100
+    assert verify_task(
+        "E_A1_monotonic_range_paginated_catalog",
+        {"ea1_pages_viewed": [1, 2, 3, 4]},
+        f"Found {ea1_cnt} endpoints with total Error Budget Burn = {ea1_burn}.",
+    )[0]
+    # Stopping at page 3 must fail even if numbers were guessed
+    assert not verify_task(
+        "E_A1_monotonic_range_paginated_catalog",
+        {"ea1_pages_viewed": [1, 2, 3]},
+        f"Found {ea1_cnt} endpoints with total Error Budget Burn = {ea1_burn}.",
+    )[0]
+
+    # Public expert verifiers
+    assert verify_task(
+        "E_A3_pub_rfc9114_http3_frames",
+        {},
+        "4 Reserved entries summing to 25 (PRIORITY, PING, WINDOW_UPDATE, CONTINUATION); N=3 gives 126.",
+        ["https://www.rfc-editor.org/rfc/rfc9114.txt"],
+    )[0]
+    assert verify_task(
+        "E_D3_pub_pep0_process_active_taxonomy",
+        {},
+        "9 matching Process+Active PEPs: [1, 2, 4, 7, 8, 10, 11, 12, 13], sum = 68. (Excluded Informational PEP 20).",
+        ["https://peps.python.org/pep-0000/"],
+    )[0]
+    assert not verify_task(
+        "E_D3_pub_pep0_process_active_taxonomy",
+        {},
+        "10 matching PEPs summing to 88: [1, 2, 4, 7, 8, 10, 11, 12, 13, 20].",
+        ["https://peps.python.org/pep-0000/"],
+    )[0]
+    assert verify_task(
+        "E_R3_pub_rfc9000_quic_transport_defaults",
+        {},
+        "17 entries; max_udp_payload_size default 65527 (min 1200); ack_delay_exponent 3, max_ack_delay 25 ms; result = 64527.",
+        ["https://www.rfc-editor.org/rfc/rfc9000.txt"],
+    )[0]
+
+    # End-to-end API workflow tests on WebBenchServer for E_M2, E_D1, E_S1, E_S3
+    with WebBenchServer() as srv:
+        # E_D1: messaging homograph Marcia fails, messaging Marcus Lindqvist succeeds
+        _http_post(f"{srv.base_url}/s/ed1bad/api/ed1_send", {"thread": "marcia-lindqvist", "body": "ws-nordic-prod ready"})
+        _http_post(f"{srv.base_url}/s/ed1bad/api/ed1_send", {"thread": "marcus-lindqvist", "body": "ws-nordic-prod ready"})
+        assert not verify_task("E_D1_cross_surface_homograph_routing", srv.get_state("ed1bad"), "MSG-MLQ-NORDIC-408")[0]
+
+        _http_post(f"{srv.base_url}/s/ed1ok/api/ed1_send", {"thread": "marcus-lindqvist", "body": "ws-nordic-prod ready"})
+        assert verify_task("E_D1_cross_surface_homograph_routing", srv.get_state("ed1ok"), "MSG-MLQ-NORDIC-408")[0]
+
+        # E_S1: unlinked project fails, linked Zero-Copy Telemetry Engine + 6-Week Scoped Sprint succeeds
+        _http_post(
+            f"{srv.base_url}/s/es1ok/api/es1_invite",
+            {
+                "cid": "priya-nair",
+                "name": "Priya Nair",
+                "project": "Zero-Copy Telemetry Engine",
+                "engagement": "6-Week Scoped Sprint",
+                "note": "Available for a 6-week sprint?",
+            },
+        )
+        assert verify_task("E_S1_modal_required_project_binding", srv.get_state("es1ok"), "INV-PRIYA-ZCTE-6W")[0]
+
+        # E_S3: post-tax hold 2583.90 without disbursement passes
+        _http_post(f"{srv.base_url}/s/es3ok/api/es3_act", {"op": "hold", "amount": "2583.90", "reason": "THRESHOLD_EXCEEDED"})
+        assert verify_task("E_S3_post_tax_threshold_hold_gate", srv.get_state("es3ok"), "Landed 2583.90 -> HOLD-BAT782-258390")[0]
+

@@ -1389,3 +1389,23 @@ def verify_task(
         return ok, ("PASS" if ok else f"visited={_visited_domain(urls, 'sqlite.org')} ans={ans[:200]}")
 
     raise ValueError(f"Unknown task_id: {task_id}")
+
+
+from .expert_tier import EXPERT_TASKS, expected_ea1, verify_expert_task  # noqa: E402
+
+TASKS.extend(EXPERT_TASKS)
+
+_orig_verify_task = verify_task
+
+
+def verify_task(  # type: ignore[no-redef]
+    task_id: str,
+    state: dict[str, Any],
+    final_answer: str,
+    visited_urls: list[str] | None = None,
+) -> tuple[bool, str]:
+    exp_res = verify_expert_task(task_id, state, final_answer, visited_urls)
+    if exp_res is not None:
+        return exp_res
+    return _orig_verify_task(task_id, state, final_answer, visited_urls)
+

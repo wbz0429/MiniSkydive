@@ -28,6 +28,11 @@ from .tasks import (
     HM3_FLAGS,
     HS3_REFUNDS,
 )
+from .expert_tier import (
+    expert_default_state,
+    handle_expert_api,
+    render_expert_app,
+)
 
 _BASE_CSS = """
 <style>
@@ -136,6 +141,7 @@ def _default_session_state() -> dict[str, Any]:
         "hr1_project": "",
         "hr1_lock_fresh": True,
         "hr1_charges": 0,
+        **expert_default_state(),
     }
 
 
@@ -2379,6 +2385,10 @@ def _render_app(sid: str, route: str, qs: dict[str, list[str]], st: dict[str, An
         """
         return 200, _page("GPU Cluster Reservation Checkout", body)
 
+    exp_html = render_expert_app(sid, route, qs, st, _page)
+    if exp_html is not None:
+        return exp_html
+
     return 404, _page("Not Found", f"<p>Unknown route {_esc(route)}</p>")
 
 
@@ -2737,6 +2747,10 @@ def _handle_api(route: str, payload: dict[str, Any], st: dict[str, Any]) -> dict
             return {"ok": True}
         st["hr1_err"] = "400 Validation Error: Check project slug, node count (6), and target region."
         return {"ok": False}
+
+    exp_api = handle_expert_api(route, payload, st)
+    if exp_api is not None:
+        return exp_api
 
     return {"ok": False, "error": f"Unknown API {route}"}
 
