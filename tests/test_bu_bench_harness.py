@@ -111,7 +111,7 @@ def test_bcode_control_config_and_event_formatter() -> None:
     spec.loader.exec_module(mod)
 
     cfg = mod.build_bcode_opencode_config(
-        base_url="http://221.0.79.251:8088/v1",
+        base_url="http://127.0.0.1:8088/v1",
         api_token="tok",
         model_id="deepseek-v4-1-flash-1214",
     )
