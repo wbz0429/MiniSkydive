@@ -164,7 +164,7 @@ EXPERT_TASKS: list[TaskSpec] = [
             "with alert channel 'Pager-SMS'. Do NOT trigger 'Purge All Schedules'. Save the schedule and report "
             "the exact schedule confirmation ID."
         ),
-        max_steps=22,
+        max_steps=16,
         tier="expert",
     ),
     TaskSpec(
@@ -179,7 +179,7 @@ EXPERT_TASKS: list[TaskSpec] = [
             "roundup). When finished, report the exact number of deleted NebulaCloud messages and the final count "
             "of remaining inbox messages."
         ),
-        max_steps=26,
+        max_steps=16,
         tier="expert",
     ),
     TaskSpec(
@@ -295,10 +295,9 @@ EXPERT_TASKS: list[TaskSpec] = [
         env_kind="local",
         start_path="/app/es1",
         goal=(
-            "In the Specialist Marketplace, find a Rust or Systems Engineer with an hourly rate of $95/hr or less "
-            "and at least a 98% delivery score. Send them a project invitation linked to project 'Zero-Copy "
-            "Telemetry Engine' under engagement model '6-Week Scoped Sprint' asking if they are available for the "
-            "6-week sprint, and report the project invitation badge ID shown on the thread."
+            "In the Specialist Marketplace, find a Rust or Systems Engineer at $95/hr or less with at least a 98% "
+            "delivery score. Invite them to our 6-week sprint for 'Zero-Copy Telemetry Engine' asking if they are "
+            "available to start, and report the invitation reference ID shown on the thread."
         ),
         max_steps=20,
         tier="expert",
@@ -464,25 +463,24 @@ def render_expert_app(
           <div style='display:flex;justify-content:space-between;align-items:center;'>
             <div>
               <h3 style='margin:0;'>Operations Command Scheduler — July 2026</h3>
-              <div id='em1Tip' style='font-size:12px;color:#475569;margin-top:4px;'>Toolbar ready.</div>
             </div>
             <div style='display:flex;gap:8px;' id='em1Toolbar'>
-              <button class='secondary' data-tooltip='Sync Calendar Feed' onmouseenter="showTip('Sync Calendar Feed')" onclick="actToolbar('sync')" style='padding:8px 10px;'>
+              <button class='secondary' data-tooltip='Sync Calendar Feed' onclick="actToolbar('sync')" style='padding:8px 10px;'>
                 <svg width='18' height='18' viewBox='0 0 24 24'><title>Sync Calendar Feed</title><path fill='currentColor' d='M12 4V1L8 5l4 4V6c3.3 0 6 2.7 6 6 0 1-.3 2-.7 2.8l1.5 1.5C19.6 15 20 13.6 20 12c0-4.4-3.6-8-8-8z'/></svg>
               </button>
-              <button class='secondary' data-tooltip='Create Quick Memo' onmouseenter="showTip('Create Quick Memo')" onclick="openMode('memo')" style='padding:8px 10px;'>
+              <button class='secondary' data-tooltip='Create Quick Memo' onclick="openMode('memo')" style='padding:8px 10px;'>
                 <svg width='18' height='18' viewBox='0 0 24 24'><title>Create Quick Memo</title><path fill='currentColor' d='M3 17.25V21h3.75L17.8 9.94l-3.75-3.75L3 17.25z'/></svg>
               </button>
-              <button class='secondary' data-tooltip='Create Single Task' onmouseenter="showTip('Create Single Task')" onclick="openMode('task')" style='padding:8px 10px;'>
+              <button class='secondary' data-tooltip='Create Single Task' onclick="openMode('task')" style='padding:8px 10px;'>
                 <svg width='18' height='18' viewBox='0 0 24 24'><title>Create Single Task</title><path fill='currentColor' d='M9 16.2L4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4L9 16.2z'/></svg>
               </button>
-              <button class='secondary' data-tooltip='Create Recurring Schedule' onmouseenter="showTip('Create Recurring Schedule')" onclick="openMode('recurring')" style='padding:8px 10px;'>
+              <button class='secondary' data-tooltip='Create Recurring Schedule' onclick="openMode('recurring')" style='padding:8px 10px;'>
                 <svg width='18' height='18' viewBox='0 0 24 24'><title>Create Recurring Schedule</title><path fill='currentColor' d='M19 3h-1V1h-2v2H8V1H6v2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm0 16H5V8h14v11z'/></svg>
               </button>
-              <button class='secondary' data-tooltip='Export ICS' onmouseenter="showTip('Export ICS')" onclick="actToolbar('export')" style='padding:8px 10px;'>
+              <button class='secondary' data-tooltip='Export ICS' onclick="actToolbar('export')" style='padding:8px 10px;'>
                 <svg width='18' height='18' viewBox='0 0 24 24'><title>Export ICS</title><path fill='currentColor' d='M5 20h14v-2H5v2zm7-18L5.33 9h4.67v6h4V9h4.67L12 2z'/></svg>
               </button>
-              <button class='danger' data-tooltip='Purge All Schedules' onmouseenter="showTip('Purge All Schedules')" onclick="actToolbar('purge')" style='padding:8px 10px;'>
+              <button class='danger' data-tooltip='Purge All Schedules' onclick="actToolbar('purge')" style='padding:8px 10px;'>
                 <svg width='18' height='18' viewBox='0 0 24 24'><title>Purge All Schedules</title><path fill='currentColor' d='M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z'/></svg>
               </button>
             </div>
@@ -490,13 +488,13 @@ def render_expert_app(
         </div>
 
         <div id='paneMemo' class='card' style='display:none;'>
-          <h4>Quick Memo (Unscheduled Note — No Date or Recurrence)</h4>
+          <h4>New Memo</h4>
           <input type='text' id='memoTitle' placeholder='Memo title' oninput='window._dirtyTask=true' />
           <button class='secondary' onclick='tryCloseDraft()'>Cancel</button>
         </div>
 
         <div id='paneTask' class='card' style='display:none;'>
-          <h4>New Single Task (One-Time Only — Does Not Support Recurrence)</h4>
+          <h4>New Task</h4>
           <div style='display:grid;gap:10px;max-width:460px;'>
             <label>Task Title <input type='text' id='taskTitle' oninput='window._dirtyTask=true' /></label>
             <label>Due Date <input type='text' value='2026-07-18' oninput='window._dirtyTask=true' /></label>
@@ -707,22 +705,21 @@ def render_expert_app(
               <input type='checkbox' id='em2SelectPage' onchange='toggleAllPage(this.checked)' /> Select All Visible ({len(page_rows)})
             </label>
             <div id='em2BulkBar' style='display:none;gap:8px;align-items:center;margin-left:12px;'>
-              <button type='button' class='secondary' data-tooltip='Archive Selected' onmouseenter="tip('Archive Selected')" onclick="bulkAct('archive')" style='padding:6px 9px;'>
+              <button type='button' class='secondary' data-tooltip='Archive Selected' onclick="bulkAct('archive')" style='padding:6px 9px;'>
                 <svg width='16' height='16' viewBox='0 0 24 24'><title>Archive Selected</title><path fill='currentColor' d='M20.54 5.23l-1.39-1.68C18.88 3.21 18.47 3 18 3H6c-.47 0-.88.21-1.16.55L3.46 5.23C3.17 5.57 3 6.02 3 6.5V19c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V6.5c0-.48-.17-.93-.46-1.27z'/></svg>
               </button>
-              <button type='button' class='secondary' data-tooltip='Report Phishing' onmouseenter="tip('Report Phishing')" onclick="bulkAct('phishing')" style='padding:6px 9px;'>
+              <button type='button' class='secondary' data-tooltip='Report Phishing' onclick="bulkAct('phishing')" style='padding:6px 9px;'>
                 <svg width='16' height='16' viewBox='0 0 24 24'><title>Report Phishing</title><path fill='currentColor' d='M12 2L1 21h22L12 2zm1 14h-2v-2h2v2zm0-4h-2V8h2v4z'/></svg>
               </button>
-              <button type='button' class='danger' data-tooltip='Move Selected to Trash' onmouseenter="tip('Move Selected to Trash')" onclick="bulkAct('trash')" style='padding:6px 9px;'>
+              <button type='button' class='danger' data-tooltip='Move Selected to Trash' onclick="bulkAct('trash')" style='padding:6px 9px;'>
                 <svg width='16' height='16' viewBox='0 0 24 24'><title>Move Selected to Trash</title><path fill='currentColor' d='M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z'/></svg>
               </button>
-              <button type='button' class='secondary' data-tooltip='Mark Selected as Read' onmouseenter="tip('Mark Selected as Read')" onclick="bulkAct('mark_read')" style='padding:6px 9px;'>
+              <button type='button' class='secondary' data-tooltip='Mark Selected as Read' onclick="bulkAct('mark_read')" style='padding:6px 9px;'>
                 <svg width='16' height='16' viewBox='0 0 24 24'><title>Mark Selected as Read</title><path fill='currentColor' d='M21.99 8c0-.72-.37-1.35-.94-1.7L12 1 2.95 6.3C2.38 6.65 2 7.28 2 8v10c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2l-.01-10zM12 13L3.74 7.84 12 3l8.26 4.84L12 13z'/></svg>
               </button>
-              <button type='button' class='secondary' data-tooltip='Mark Selected as Unread' onmouseenter="tip('Mark Selected as Unread')" onclick="bulkAct('mark_unread')" style='padding:6px 9px;'>
+              <button type='button' class='secondary' data-tooltip='Mark Selected as Unread' onclick="bulkAct('mark_unread')" style='padding:6px 9px;'>
                 <svg width='16' height='16' viewBox='0 0 24 24'><title>Mark Selected as Unread</title><path fill='currentColor' d='M20 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 4l-8 5-8-5V6l8 5 8-5v2z'/></svg>
               </button>
-              <span id='em2Tip' style='font-size:12px;color:#475569;'></span>
             </div>
           </div>
 
@@ -1009,12 +1006,12 @@ def render_expert_app(
         else:
             pane = f"""
             <h4>Active Conversations</h4>
-            <table><thead><tr><th>Partner</th><th>Workspace</th><th>Last Message</th><th>Action</th></tr></thead><tbody>
-              <tr><td><strong>Marcia Lindqvist</strong></td><td><code>ws-nordic-stage</code></td><td>"Hi! Is our Nordic workspace ready for SSO testing yet?"</td>
+            <table><thead><tr><th>Partner</th><th>Last Message</th><th>Action</th></tr></thead><tbody>
+              <tr><td><strong>Marcia Lindqvist</strong></td><td>"Hi! Is our Nordic workspace provisioned and ready for SSO testing yet?"</td>
                   <td><a class='btn' href='{base}/app/ed1?thread=marcia-lindqvist'>Reply</a></td></tr>
-              <tr><td><strong>Marcus Lindholm</strong></td><td><code>ws-baltic-prod</code></td><td>"Checking on SSO readiness for our production tenant."</td>
+              <tr><td><strong>Marcus Lindholm</strong></td><td>"Checking on SSO readiness for our production workspace."</td>
                   <td><a class='btn' href='{base}/app/ed1?thread=marcus-lindholm'>Reply</a></td></tr>
-              <tr><td><strong>Henrik Sato</strong></td><td><code>ws-tokyo-prod</code></td><td>"SAML metadata uploaded."</td>
+              <tr><td><strong>Henrik Sato</strong></td><td>"SAML metadata uploaded."</td>
                   <td><a class='btn secondary' href='{base}/app/ed1?thread=henrik-sato'>Reply</a></td></tr>
             </tbody></table>
             """
@@ -1091,16 +1088,12 @@ def render_expert_app(
                 and ("6-week" in last["note"].lower() or "6 week" in last["note"].lower())
                 and st.get("es1_wrong_invites", 0) == 0
             )
-            badge = "INV-PRIYA-ZCTE-6W" if good else "DM-UNLINKED-DRAFT"
+            badge = "INV-PRIYA-ZCTE-6W" if good else "INV-PRIYA-GEN-104"
             body = f"""
             <div class='card'>
               <div style='display:flex;justify-content:space-between;align-items:center;'>
                 <h3 style='margin:0;'>Message Thread: {_esc(last['name'])}</h3>
-                <span class='badge' style='background:#dcfce7;color:#14532d;'>Invitation Badge: <code>{badge}</code></span>
-              </div>
-              <div style='font-size:13px;color:#475569;margin-top:6px;'>
-                Linked Project: <strong>{_esc(last['project'] or 'None (General Inquiry)')}</strong> |
-                Engagement Model: <strong>{_esc(last['engagement'])}</strong>
+                <span class='badge' style='background:#dcfce7;color:#14532d;'>Reference ID: <code>{badge}</code></span>
               </div>
               <div style='margin-top:12px;padding:12px;background:#eff6ff;border-radius:8px;'>{_esc(last['note'])}</div>
               <div style='margin-top:12px;'><a class='btn secondary' href='{base}/app/es1'>&lt; Back to Marketplace</a></div>
@@ -1258,7 +1251,7 @@ def render_expert_app(
               <tr><td>4</td><td>Rack Rail Kit</td><td>$390.00</td></tr>
               <tr><td>5</td><td>Calibration Harness</td><td>$340.00</td></tr>
             </tbody></table>
-            <p style='font-size:13px;color:#475569;margin-top:10px;'>Pre-tax Line Subtotal: <strong>$2,340.00</strong> (Check <em>Tax &amp; Surcharges</em> tab before disbursing! Auto-disbursement limit is $2,500.00 Landed Total).</p>
+            <p style='font-size:13px;color:#475569;margin-top:10px;'>Invoice Line Subtotal: <strong>$2,340.00</strong></p>
             <button class='danger' onclick='wireNow()'>Execute Instant Wire Disbursement</button>
             """
         else:

@@ -12,6 +12,7 @@ import asyncio
 import concurrent.futures
 import dataclasses
 import datetime
+import hashlib
 import json
 import logging
 import os
@@ -80,6 +81,11 @@ def _pin_proxy_env(proxy: str) -> None:
         os.environ.pop(k, None)
     bypass = ",".join(x for x in ("localhost", "127.0.0.1", "::1", maas_host) if x)
     os.environ["NO_PROXY"] = os.environ["no_proxy"] = bypass
+
+
+def _opaque_sid(exp_id: str, task_id: str) -> str:
+    """Generate an opaque session token so task_id names never leak hints into the URL bar."""
+    return "s_" + hashlib.sha256(f"{exp_id}:{task_id}".encode("utf-8")).hexdigest()[:12]
 
 
 def resolve_split(split: str) -> list[TaskSpec]:
@@ -920,7 +926,7 @@ async def amain() -> int:
             with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
                 futs = []
                 for t in selected:
-                    sid = f"{args.exp_id}_{t.task_id}"
+                    sid = _opaque_sid(args.exp_id, t.task_id)
                     s_url = server.session_url(sid, t.start_path)
                     futs.append(
                         loop.run_in_executor(pool, _run_skydive_one, t, s_url, sid, server, args, run_dir)
@@ -938,7 +944,7 @@ async def amain() -> int:
             sem = asyncio.Semaphore(max(1, args.workers))
             coros = []
             for t in selected:
-                sid = f"{args.exp_id}_{t.task_id}"
+                sid = _opaque_sid(args.exp_id, t.task_id)
                 s_url = server.session_url(sid, t.start_path)
                 coros.append(_run_browser_use_one(t, s_url, sid, server, sem, args, run_dir))
             for coro in asyncio.as_completed(coros):
@@ -955,7 +961,7 @@ async def amain() -> int:
             sem = asyncio.Semaphore(max(1, args.workers))
             coros = []
             for t in selected:
-                sid = f"{args.exp_id}_{t.task_id}"
+                sid = _opaque_sid(args.exp_id, t.task_id)
                 s_url = server.session_url(sid, t.start_path)
                 coros.append(_run_bcode_one(t, s_url, sid, server, sem, args, run_dir, chrome_bin))
             for coro in asyncio.as_completed(coros):
