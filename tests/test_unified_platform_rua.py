@@ -41,6 +41,10 @@ def test_unified_config_and_rua_v8_bridge() -> None:
 
     cfg.agent.dry_run = False
     assert should_auto_route_browser_cua("Starting URL: http://127.0.0.1:8795/s/demo/app/p1\nRoute PCB", cfg) is True
+    assert should_auto_route_browser_cua("去 Excalidraw 画一个三层微服务架构图", cfg) is True
+    assert should_auto_route_browser_cua("在浏览器里搜索查一下 Python PEP 664 的发布日期", cfg) is True
+    assert should_auto_route_browser_cua("打开微信给张三发消息", cfg) is False
+    assert extract_initial_url_and_goal("去 Excalidraw 画一个架构图")[0] == "https://excalidraw.com"
     cfg.agent.device_target = "browser"
     assert should_auto_route_browser_cua("帮我查一下今天最新的 RFC 9114 规范", cfg) is True
 

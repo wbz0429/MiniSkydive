@@ -21,6 +21,15 @@ from .live_browser import LiveBrowserRunner, LiveEpisodeResult
 from .llm_bridge import load_maas_credentials
 
 _URL_EXTRACT_RE = re.compile(r"(https?://[^\s'\"<>)\]]+)")
+_KNOWN_WEB_APPS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bexcalidraw\b", re.IGNORECASE), "https://excalidraw.com"),
+    (re.compile(r"\bdraw\.io\b|\bdiagrams\.net\b", re.IGNORECASE), "https://app.diagrams.net"),
+    (re.compile(r"\btldraw\b", re.IGNORECASE), "https://www.tldraw.com"),
+)
+_VOICE_WEB_INTENT_RE = re.compile(
+    r"(在浏览器(里|中|上)|去网页(里|中|上)?|打开网页|搜索网页|上网查|去网站|excalidraw|draw\.io|tldraw)",
+    re.IGNORECASE,
+)
 _BROWSER_INTENT_RE = re.compile(
     r"(excalidraw|draw\.io|figma|tldraw|canvas|画板|白板|网页|浏览器|网站|后台|搜索网页|打开网址|路由布线|病灶勾画|拓扑图)",
     re.IGNORECASE,
@@ -102,6 +111,9 @@ def extract_initial_url_and_goal(raw_goal: str) -> tuple[str, str]:
     if m:
         url = m.group(1).rstrip(".,;，。！")
         return url, goal
+    for pat, known_url in _KNOWN_WEB_APPS:
+        if pat.search(goal):
+            return known_url, goal
     return "about:blank", goal
 
 
@@ -124,6 +136,8 @@ def should_auto_route_browser_cua(goal: str, app_cfg: AppConfig) -> bool:
     if has_url and len(goal.strip()) >= 28:
         return True
     if has_url and _BROWSER_INTENT_RE.search(goal):
+        return True
+    if _VOICE_WEB_INTENT_RE.search(goal) and len(goal.strip()) >= 8:
         return True
     return False
 
