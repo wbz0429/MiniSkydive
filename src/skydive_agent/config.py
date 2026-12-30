@@ -70,6 +70,7 @@ class LLMConfig:
     reflect_model: str = ""
     reflect_api_key_value: str = ""
     timeout_s: float = 60.0
+    fast_ttft_timeout_s: float = 6.0  # First-token hedge timeout for fast S1 stream before fresh-socket retry
     action_max_tokens: int = 768
     reflect_max_tokens: int = 6144
     reflect_reasoning_effort: str = "low"

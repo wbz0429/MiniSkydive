@@ -238,15 +238,30 @@ serialSelect.addEventListener("change", updateDeviceTarget);
 document.getElementById("refreshDevBtn").addEventListener("click", loadDeviceInfo);
 
 let refreshInFlight = false;
+let screenPollTimer = null;
 function refreshScreen() {
-  if (refreshInFlight) return;
+  if (document.hidden || refreshInFlight) return;
   refreshInFlight = true;
   const next = new Image();
   next.onload = () => { screenImg.src = next.src; refreshInFlight = false; };
   next.onerror = () => { refreshInFlight = false; };
   next.src = "/v1/device/screenshot.jpg?t=" + Date.now();
 }
-setInterval(refreshScreen, 450);
+function scheduleNextScreenPoll() {
+  clearTimeout(screenPollTimer);
+  const busy = micActive || (statusText && !/idle|ready|connected/i.test(statusText.textContent || ""));
+  const intervalMs = document.hidden ? 4000 : (busy ? 750 : 2500);
+  screenPollTimer = setTimeout(() => {
+    refreshScreen();
+    scheduleNextScreenPoll();
+  }, intervalMs);
+}
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) refreshScreen();
+  scheduleNextScreenPoll();
+});
+refreshScreen();
+scheduleNextScreenPoll();
 
 function showCaption(text, ttlMs = 6000) {
   if (!text) return;

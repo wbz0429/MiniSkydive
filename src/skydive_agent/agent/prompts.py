@@ -23,7 +23,8 @@ _PLATFORM_PROMPT_PROFILES: dict[str, dict[str, str]] = {
         "stroke_hint": "in-app mouse-drag brush stroke inside Freeform/whiteboards only",
         "platform_tips": (
             'macOS tips: use `open_app "App Name"` directly instead of `cmd+space` (which may switch input methods); '
-            'use `open_url "https://..."` directly to navigate to a URL instead of clicking the address bar and typing. '
+            'use `open_url "https://..."` directly to navigate to a URL instead of clicking the address bar and typing; '
+            "in `run_bash`, never run recursive `osascript` `entire contents` / `UI elements` tree walks on Electron apps (stalls 8-30s) — read UI positions directly from the screenshot. "
             "Keep `wait` short (300–1500 ms)."
         ),
         "overlay_surface_rule": "directly on the transparent Metal overlay — do NOT open `Preview` or Freeform/Notes,",

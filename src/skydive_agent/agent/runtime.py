@@ -1977,7 +1977,16 @@ class SkyDiveRuntime:
                     think_update_note = ""
                     if post_think_frames:
                         had_live_motion = len(post_think_frames) >= 2
-                        attach_frame, attach_extra_frames = self._sample_motion_frames(post_think_frames, max_frames=5)
+                        eff_think_edge = int(self.cfg.agent.model_frame_max_edge or 0) or max(
+                            640, int(self.cfg.agent.watch_max_edge or 1024)
+                        )
+                        attach_frame, attach_extra_frames = self._sample_motion_frames(
+                            post_think_frames,
+                            max_frames=5,
+                            live_edge=eff_think_edge,
+                        )
+                        if attach_frame is not None and not attach_extra_frames:
+                            attach_frame = self._prepare_model_frame(attach_frame)
                         seq_span = (
                             f"seq={post_think_frames[0].seq}..{post_think_frames[-1].seq}"
                             if len(post_think_frames) > 1
@@ -1998,7 +2007,11 @@ class SkyDiveRuntime:
                         if recalled_history
                         else "\n"
                     )
-                    res_frame = attach_extra_frames[-1] if attach_extra_frames else attach_frame
+                    res_frame = (
+                        attach_extra_frames[-1]
+                        if attach_extra_frames
+                        else (attach_frame or self._prepare_model_frame(self._latest_frame))
+                    )
                     fast_user_text = (
                         f"[MODE: FAST_ACTION]\n"
                         f"Timestamp: {format_ts()}\n"
@@ -3047,6 +3060,9 @@ class SkyDiveRuntime:
                     drained_pre_reflect = self._drain_live_frames(label=f"pre_reflect_{step}")
                     if drained_pre_reflect:
                         post_frame = drained_pre_reflect[-1]
+                if post_frame is not None:
+                    post_frame = self._prepare_model_frame(post_frame) or post_frame
+                    self._latest_frame = post_frame
 
                 think_captured_frames: list[ScreenFrame] = []
                 think_stop = asyncio.Event()

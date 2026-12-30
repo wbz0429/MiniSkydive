@@ -17,6 +17,7 @@ import json
 import os
 import re
 import signal
+import time
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -554,6 +555,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 sess._last_app_frame_at = 0.0
         return await get_device(req)
 
+    _native_shot_cache: dict[str, Any] = {"ts": 0.0, "jpeg": b""}
+
     async def device_screenshot(_req: Request) -> Response:
         # 1. If any session is actively running RUA v8 Browser-CUA (or set to browser target) with a live frame, mirror it!
         for sess in list(sessions._app_sessions.values()):
@@ -567,6 +570,11 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         for sess in list(sessions._app_sessions.values()):
             if sess._resolved_target() not in ("android", "browser") and sess.latest_app_frame is not None:
                 return Response(sess.latest_app_frame.jpeg_bytes, media_type="image/jpeg")
+        now_mono = time.monotonic()
+        if _native_shot_cache["jpeg"] and (now_mono - float(_native_shot_cache["ts"])) < 0.85:
+            return Response(_native_shot_cache["jpeg"], media_type="image/jpeg")
+        if rt.latest_frame is not None and (time.time() - float(rt.latest_frame.ts)) < 0.85:
+            return Response(rt.latest_frame.jpeg_bytes, media_type="image/jpeg")
         try:
             frame = await asyncio.to_thread(
                 rt._capture_native_screen,
@@ -574,6 +582,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 jpeg_quality=58,
                 seq=0,
             )
+            _native_shot_cache["ts"] = time.monotonic()
+            _native_shot_cache["jpeg"] = frame.jpeg_bytes
             return Response(frame.jpeg_bytes, media_type="image/jpeg")
         except Exception:
             if rt.latest_frame is not None:

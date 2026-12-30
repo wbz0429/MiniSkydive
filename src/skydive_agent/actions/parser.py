@@ -11,8 +11,11 @@ from ..types import ActionCommand
 
 _STRING_VERBS = {"say", "reply", "answer", "popup", "speak", "type", "open_app", "open_url", "done", "escalate", "plan"}
 _PREFIX_RE = re.compile(r"^(?:[-*•>]+\s*|\d+[.)]\s+|`+)")
-_DSML_INVOKE_RE = re.compile(r'^<[｜|]DSML[｜|]\s*invoke\s+name=["\']([A-Za-z_]+)["\']\s*>?\s*')
-_DSML_CLOSE_RE = re.compile(r"</?[｜|]DSML[｜|][^>]*>")
+_DSML_INVOKE_RE = re.compile(
+    r'^<[｜|]+\s*DSML\s*[｜|]+\s*invoke\s+name=["\']([^"\'<>｜|]+)["\']?(?:\s+[A-Za-z_]+=["\'][^"\']*["\'])*\s*>?\s*',
+    re.IGNORECASE,
+)
+_DSML_CLOSE_RE = re.compile(r"(?:</?\s*)?[｜|]+\s*DSML\s*[｜|]+[^>]*>", re.IGNORECASE)
 
 
 _OVERLAY_ALIASES = {
@@ -55,11 +58,16 @@ def _parse_xy(raw_x: str, raw_y: str) -> tuple[int, int]:
 
 def _clean_line(raw: str) -> str:
     s = raw.strip()
-    if "<｜DSML｜" in s or "<|DSML|" in s:
+    had_dsml = "DSML" in s and ("｜" in s or "|" in s)
+    if had_dsml:
         s = _DSML_INVOKE_RE.sub(r"\1 ", s)
         s = _DSML_CLOSE_RE.sub("", s).strip()
     for a, b in (("“", '"'), ("”", '"'), ("„", '"'), ("‘", "'"), ("’", "'")):
         s = s.replace(a, b)
+    if had_dsml and s.endswith('"'):
+        parts = s.split(None, 1)
+        if len(parts) == 2 and parts[0].lower() in _STRING_VERBS and not parts[1].startswith(('"', "'")):
+            s = f"{parts[0]} {parts[1][:-1].rstrip()}"
     s = _PREFIX_RE.sub("", s).strip()
     while s.endswith("`"):
         s = s[:-1].strip()
@@ -347,34 +355,69 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
 
 
 _DSML_BLOCK_INVOKE_RE = re.compile(
-    r'<[｜|]DSML[｜|]\s*invoke\s+name=["\']([A-Za-z_]+)["\']\s*>(.*?)</[｜|]DSML[｜|]\s*invoke\s*>',
-    re.DOTALL,
+    r'<[｜|]+\s*DSML\s*[｜|]+\s*invoke\s+name=["\']([^"\'<>｜|]+)["\']?[^>]*>(.*?)</[｜|]+\s*DSML\s*[｜|]+\s*invoke\s*>',
+    re.DOTALL | re.IGNORECASE,
 )
 _DSML_PARAM_RE = re.compile(
-    r'<[｜|]DSML[｜|]\s*parameter\s+name=["\']([A-Za-z_]+)["\'][^>]*>(.*?)</[｜|]DSML[｜|]\s*parameter\s*>',
-    re.DOTALL,
+    r'<(?:[｜|]+\s*DSML\s*[｜|]+\s*)?parameter\s+name=["\']([A-Za-z0-9_]+)["\'][^>]*>(.*?)</(?:[｜|]+\s*DSML\s*[｜|]+\s*)?parameter\s*>',
+    re.DOTALL | re.IGNORECASE,
 )
+_DSML_PARAM_SPLIT_RE = re.compile(r"<(?:[｜|]+\s*DSML\s*[｜|]+\s*)?parameter\b", re.IGNORECASE)
 
 
 def _dsml_block_to_line(verb: str, inner: str) -> str | None:
     params = {k.strip().lower(): v.strip() for k, v in _DSML_PARAM_RE.findall(inner)}
-    v = verb.strip().lower()
-    if v in ("click", "double_click", "right_click", "move") and "x" in params and "y" in params:
-        return f"{v} {params['x']} {params['y']}"
-    if v == "drag" and all(k in params for k in ("x1", "y1", "x2", "y2")):
-        return f"drag {params['x1']} {params['y1']} {params['x2']} {params['y2']}"
-    if v == "scroll" and "x" in params and "y" in params:
-        return f"scroll {params['x']} {params['y']} {params.get('dx', '0')} {params.get('dy', '0')}"
+    lead_raw = _DSML_PARAM_SPLIT_RE.split(inner, maxsplit=1)[0]
+    lead_body = _DSML_CLOSE_RE.sub("", lead_raw).strip()
+    v_tokens = verb.strip().split()
+    v = v_tokens[0].lower() if v_tokens else ""
+    inline_rest = " ".join(v_tokens[1:] + ([lead_body] if lead_body else [])).strip()
+    if inline_rest and not params:
+        return f"{v} {inline_rest}"
+    if v in ("click", "double_click", "right_click", "move"):
+        if ("x" not in params or "y" not in params) and inline_rest:
+            pts = inline_rest.replace(",", " ").split()
+            if len(pts) >= 2:
+                params.setdefault("x", pts[0])
+                params.setdefault("y", pts[1])
+        if "x" in params and "y" in params:
+            return f"{v} {params['x']} {params['y']}"
+    if v == "drag":
+        if not all(k in params for k in ("x1", "y1", "x2", "y2")) and inline_rest:
+            pts = inline_rest.replace(",", " ").split()
+            if len(pts) >= 4:
+                for k_i, p_i in zip(("x1", "y1", "x2", "y2"), pts[:4]):
+                    params.setdefault(k_i, p_i)
+        if all(k in params for k in ("x1", "y1", "x2", "y2")):
+            return f"drag {params['x1']} {params['y1']} {params['x2']} {params['y2']}"
+    if v == "scroll":
+        if ("x" not in params or "y" not in params) and inline_rest:
+            pts = inline_rest.replace(",", " ").split()
+            if len(pts) >= 2:
+                params.setdefault("x", pts[0])
+                params.setdefault("y", pts[1])
+            if len(pts) >= 4:
+                params.setdefault("dx", pts[2])
+                params.setdefault("dy", pts[3])
+        if "x" in params and "y" in params:
+            return f"scroll {params['x']} {params['y']} {params.get('dx', '0')} {params.get('dy', '0')}"
     if v in ("type", "say", "open_app", "open_url", "done", "escalate"):
-        val = params.get("text") or params.get("url") or params.get("app") or params.get("message") or next(iter(params.values()), "")
+        val = (
+            params.get("text")
+            or params.get("url")
+            or params.get("app")
+            or params.get("message")
+            or next(iter(params.values()), "")
+            or inline_rest
+        )
         if val:
-            return f"{v} {json.dumps(val, ensure_ascii=False)}"
+            return f"{v} {json.dumps(_unquote(val), ensure_ascii=False)}"
     if v in ("press", "hotkey"):
-        val = params.get("keys") or params.get("key") or next(iter(params.values()), "")
+        val = params.get("keys") or params.get("key") or next(iter(params.values()), "") or inline_rest
         if val:
             return f"{v} {val}"
     if v == "wait":
-        val = params.get("ms") or params.get("duration") or next(iter(params.values()), "300")
+        val = params.get("ms") or params.get("duration") or next(iter(params.values()), "") or inline_rest or "300"
         return f"wait {val}"
     if v == "clear":
         return "clear"
@@ -386,24 +429,32 @@ class LineActionParser:
         self._buf = ""
         self._dsml_buf = ""
 
+    def _drain_dsml_buf(self, *, force_unclosed: bool = False) -> list[ActionCommand]:
+        out: list[ActionCommand] = []
+        while True:
+            m = _DSML_BLOCK_INVOKE_RE.search(self._dsml_buf)
+            if not m:
+                break
+            synthesized = _dsml_block_to_line(m.group(1), m.group(2))
+            if synthesized and (cmd := parse_action_line(synthesized)) is not None:
+                out.append(cmd)
+            self._dsml_buf = self._dsml_buf[m.end() :]
+        if force_unclosed and self._dsml_buf.strip():
+            for raw_ln in self._dsml_buf.splitlines():
+                if (cmd := parse_action_line(raw_ln)) is not None:
+                    out.append(cmd)
+            self._dsml_buf = ""
+        return out
+
     def _consume_line(self, line: str) -> list[ActionCommand]:
         s = line.strip()
         if not s:
             return []
-        if self._dsml_buf or ("DSML" in s and "<" in s and "invoke" in s and not parse_action_line(s)):
+        has_dsml_invoke = "DSML" in s and ("｜" in s or "|" in s) and "<" in s and "invoke" in s.lower()
+        if self._dsml_buf or (has_dsml_invoke and not parse_action_line(s)):
             self._dsml_buf += line + "\n"
-            out: list[ActionCommand] = []
-            while True:
-                m = _DSML_BLOCK_INVOKE_RE.search(self._dsml_buf)
-                if not m:
-                    break
-                synthesized = _dsml_block_to_line(m.group(1), m.group(2))
-                if synthesized and (cmd := parse_action_line(synthesized)) is not None:
-                    out.append(cmd)
-                self._dsml_buf = self._dsml_buf[m.end() :]
-            if "calls>" in s and "</" in s:
-                self._dsml_buf = ""
-            return out
+            is_calls_end = "calls>" in s.lower() and "</" in s
+            return self._drain_dsml_buf(force_unclosed=is_calls_end)
         cmd = parse_action_line(line)
         return [cmd] if cmd is not None else []
 
@@ -421,11 +472,7 @@ class LineActionParser:
             out.extend(self._consume_line(self._buf))
             self._buf = ""
         if self._dsml_buf.strip():
-            for m in _DSML_BLOCK_INVOKE_RE.finditer(self._dsml_buf):
-                synthesized = _dsml_block_to_line(m.group(1), m.group(2))
-                if synthesized and (cmd := parse_action_line(synthesized)) is not None:
-                    out.append(cmd)
-            self._dsml_buf = ""
+            out.extend(self._drain_dsml_buf(force_unclosed=True))
         return out
 
 

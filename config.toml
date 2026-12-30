@@ -79,7 +79,7 @@ active_stream_min_change_ratio = 0.012
 think_frame_interval_ms = 220
 watch_max_edge = 1024
 jpeg_quality = 55
-model_frame_max_edge = 800
+model_frame_max_edge = 1024
 motion_frame_max_edge = 480
 motion_max_frames = 2
 max_context_images = 14
@@ -100,7 +100,7 @@ early_action_min_chars = 3
 early_action_max_per_utterance = 5
 # Slow-model memory interval recall & controlled bash tool
 allow_slow_bash = true
-slow_bash_timeout_s = 30.0
+slow_bash_timeout_s = 12.0
 slow_max_tool_rounds = 12
 
 [browser]

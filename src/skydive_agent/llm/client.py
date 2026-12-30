@@ -11,6 +11,7 @@ Supports two execution modes against the SAME deployed model & shared KV-cache p
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -291,61 +292,81 @@ class UnifiedDualModeLLM:
         await self._ensure_dedup_probe()
         call_ttft_ms: float | None = None
         t0 = time.perf_counter()
+        raw_ttft_limit = float(getattr(self.cfg, "fast_ttft_timeout_s", 0.0) or 0.0)
+        ttft_limit_s: float | None = (
+            min(float(self.cfg.timeout_s), raw_ttft_limit) if raw_ttft_limit > 0.0 else None
+        )
 
         force_keys: set[str] | None = None
+        force_fresh_conn = False
         for attempt in range(3):
             wire_msgs, newly_sent = self._compress_images(messages, force_upload_keys=force_keys)
             payload = self.build_fast_action_payload(wire_msgs)
+            req_headers = self._headers()
+            if force_fresh_conn:
+                req_headers = {**req_headers, "Connection": "close"}
             yielded_any = False
+            use_ttft_deadline = ttft_limit_s is not None and attempt < 2
             try:
-                async with self._client.stream("POST", self._endpoint(), headers=self._headers(), json=payload) as resp:
-                    if resp.status_code == 409 and attempt == 0:
-                        raw_err = await resp.aread()
-                        try:
-                            missing = set(json.loads(raw_err).get("missing_keys") or [])
-                        except Exception:
-                            missing = set(self._uploaded_img_keys)
-                        self._uploaded_img_keys.difference_update(missing)
-                        force_keys = missing or set(self._uploaded_img_keys)
-                        continue
-                    if resp.status_code in (500, 502, 503, 504) and attempt < 2:
-                        if resp.status_code in (502, 503, 504) and self._activate_fallback(f"HTTP {resp.status_code}"):
-                            force_keys = None
+                async with contextlib.AsyncExitStack() as stack:
+                    ttft_cm = (
+                        await stack.enter_async_context(asyncio.timeout(ttft_limit_s))
+                        if use_ttft_deadline
+                        else None
+                    )
+                    async with self._client.stream("POST", self._endpoint(), headers=req_headers, json=payload) as resp:
+                        if resp.status_code == 409 and attempt == 0:
+                            raw_err = await resp.aread()
+                            try:
+                                missing = set(json.loads(raw_err).get("missing_keys") or [])
+                            except Exception:
+                                missing = set(self._uploaded_img_keys)
+                            self._uploaded_img_keys.difference_update(missing)
+                            force_keys = missing or set(self._uploaded_img_keys)
                             continue
-                        await asyncio.sleep(0.35 * (attempt + 1))
-                        continue
-                    if resp.status_code >= 400:
-                        body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
-                        raise RuntimeError(f"Fast action LLM HTTP {resp.status_code}: {body}")
-                    self._uploaded_img_keys.update(newly_sent)
-                    async for line in resp.aiter_lines():
-                        if not line or not line.startswith("data:"):
+                        if resp.status_code in (500, 502, 503, 504) and attempt < 2:
+                            if resp.status_code in (502, 503, 504) and self._activate_fallback(f"HTTP {resp.status_code}"):
+                                force_keys = None
+                                continue
+                            force_fresh_conn = True
+                            await asyncio.sleep(0.35 * (attempt + 1))
                             continue
-                        data_str = line[5:].strip()
-                        if data_str == "[DONE]":
-                            break
-                        try:
-                            ev = json.loads(data_str)
-                        except json.JSONDecodeError:
-                            continue
-                        if ev.get("error") is not None:
-                            # Normal stream completion would flush a potentially truncated action.
-                            raise RuntimeError("Fast action LLM stream error")
-                        if isinstance(ev.get("usage"), dict):
-                            self.last_usage = ev["usage"]
-                        choices = ev.get("choices") or []
-                        if not choices:
-                            continue
-                        delta = choices[0].get("delta") or {}
-                        content = delta.get("content")
-                        if content:
-                            if call_ttft_ms is None:
-                                call_ttft_ms = (time.perf_counter() - t0) * 1000.0
-                                self.last_ttft_ms = call_ttft_ms
-                            yielded_any = True
-                            yield content
-                    break
+                        if resp.status_code >= 400:
+                            body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
+                            raise RuntimeError(f"Fast action LLM HTTP {resp.status_code}: {body}")
+                        self._uploaded_img_keys.update(newly_sent)
+                        async for line in resp.aiter_lines():
+                            if not line or not line.startswith("data:"):
+                                continue
+                            data_str = line[5:].strip()
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                ev = json.loads(data_str)
+                            except json.JSONDecodeError:
+                                continue
+                            if ev.get("error") is not None:
+                                # Normal stream completion would flush a potentially truncated action.
+                                raise RuntimeError("Fast action LLM stream error")
+                            if isinstance(ev.get("usage"), dict):
+                                self.last_usage = ev["usage"]
+                            choices = ev.get("choices") or []
+                            if not choices:
+                                continue
+                            delta = choices[0].get("delta") or {}
+                            content = delta.get("content")
+                            if content:
+                                if call_ttft_ms is None:
+                                    call_ttft_ms = (time.perf_counter() - t0) * 1000.0
+                                    self.last_ttft_ms = call_ttft_ms
+                                if not yielded_any and ttft_cm is not None:
+                                    # First token arrived: disarm the TTFT hedge timer for the remainder of the stream.
+                                    ttft_cm.reschedule(None)
+                                yielded_any = True
+                                yield content
+                        break
             except (
+                TimeoutError,
                 httpx.ConnectError,
                 httpx.ConnectTimeout,
                 httpx.RemoteProtocolError,
@@ -354,10 +375,15 @@ class UnifiedDualModeLLM:
                 httpx.WriteError,
                 httpx.PoolTimeout,
             ) as exc:
+                if isinstance(exc, TimeoutError) and not yielded_any and attempt < 2:
+                    # Stalled upstream worker / wedged keep-alive socket: immediately retry on a fresh TCP connection!
+                    force_fresh_conn = True
+                    continue
                 if not yielded_any and self._activate_fallback(type(exc).__name__):
                     force_keys = None
                     continue
                 if not yielded_any and attempt < 2:
+                    force_fresh_conn = True
                     await asyncio.sleep(0.35 * (attempt + 1))
                     continue
                 raise

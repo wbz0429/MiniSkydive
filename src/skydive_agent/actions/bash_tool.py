@@ -19,6 +19,13 @@ _DANGEROUS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(?:mkfs|diskutil\s+erase|dd\s+if=.*of=/dev/)", re.IGNORECASE), "disk formatting / raw device overwrite"),
     (re.compile(r"\b(?:shutdown|reboot|halt|poweroff)\b", re.IGNORECASE), "system power command"),
     (re.compile(r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:"), "fork bomb"),
+    (
+        re.compile(
+            r"\bosascript\b[\s\S]*(?:\bentire\s+contents\b|\bon\s+\w+\s*\([^)]*\)\s*[\s\S]*\bUI\s+elements\b)",
+            re.IGNORECASE,
+        ),
+        "recursive osascript AX traversal (`entire contents` / recursive `UI elements` walk) freezes Electron apps like Feishu/VS Code for 8-30s; ground coordinates directly from the 1024px screenshot or query only top-level `window 1` `{name, position, size}`",
+    ),
 )
 
 # ---------------------------------------------------------------------------
